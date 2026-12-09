@@ -1,0 +1,177 @@
+import { describe, expect, test } from 'bun:test';
+import { Agent37Error, type Agent37Port, type Agent37Vm } from '../src/agent37/client';
+import {
+  type ControllerDeps,
+  type ControllerSettings,
+  handleCompleted,
+  handleQueued,
+} from '../src/service/on-workflow-job';
+
+type Created = { name: string; env: Record<string, string>; metadata: Record<string, string> };
+
+type FakeAgent37 = Agent37Port & { created: Created[] };
+
+const fakeAgent37 = (): FakeAgent37 => {
+  const created: Created[] = [];
+  const vms: Agent37Vm[] = [];
+  return {
+    created,
+    async createVm({ name, env, metadata }) {
+      created.push({ name, env, metadata });
+      const vm = { id: `vm-${name}`, name, status: 'running', createdAt: 0, metadata };
+      vms.push(vm);
+      return vm;
+    },
+    async exec() {
+      return { exitCode: 0, stdout: 'RUNBOX_RUNNER_STARTED', stderr: '' };
+    },
+    async deleteVm(id) {
+      const index = vms.findIndex((vm) => vm.id === id);
+      if (index >= 0) vms.splice(index, 1);
+    },
+    async listVms({ prefix }) {
+      return vms.filter((vm) => vm.name.startsWith(prefix));
+    },
+  };
+};
+
+const setup = (options: { settings?: Partial<ControllerSettings>; agent37?: FakeAgent37 } = {}) => {
+  const agent37 = options.agent37 ?? fakeAgent37();
+  const jitCalls: Array<{ name: string; labels: string[] }> = [];
+  const settings: ControllerSettings = {
+    maxVms: 10,
+    allowPublicRepos: false,
+    ...options.settings,
+  };
+  const deps: ControllerDeps = {
+    github: {
+      async generateJitConfig(input) {
+        jitCalls.push({ name: input.name, labels: input.labels });
+        return 'JIT-CONFIG';
+      },
+    },
+    agent37,
+    settings,
+    bootstrapScript: '#!/usr/bin/env bash\necho hi\n',
+    now: () => 1_000_000,
+  };
+  return { agent37, jitCalls, deps };
+};
+
+const queuedEvent = {
+  installationId: 7,
+  job: { id: 42, labels: ['self-hosted', 'runbox'] },
+  repo: 'acme/widgets',
+  repoIsPublic: false,
+};
+
+describe('handleQueued', () => {
+  test('creates one VM named runbox-<job id>, generates JIT config, runs bootstrap', async () => {
+    const { agent37, deps } = setup();
+    const result = await handleQueued(deps, queuedEvent);
+
+    expect(result).toEqual({
+      kind: 'started',
+      vmName: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+    expect(agent37.created).toHaveLength(1);
+    expect(agent37.created[0]?.name).toBe('runbox-42');
+    expect(agent37.created[0]?.env.RUNBOX_JIT).toBe('JIT-CONFIG');
+  });
+
+  test('sets instance metadata so reconcile can read the job back', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    expect(agent37.created[0]?.metadata).toEqual({
+      runbox: '1',
+      job_id: '42',
+      repo: 'acme/widgets',
+      installation_id: '7',
+    });
+  });
+
+  test('is idempotent: a second queued does not create a second VM', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    const second = await handleQueued(deps, queuedEvent);
+
+    expect(second).toEqual({ kind: 'already-started', vmName: 'runbox-42' });
+    expect(agent37.created).toHaveLength(1);
+  });
+
+  test('treats a create conflict (409) as already started', async () => {
+    const agent37 = fakeAgent37();
+    agent37.listVms = async () => [];
+    agent37.createVm = async () => {
+      throw new Agent37Error('agent37 create runbox-42 -> 409', 409);
+    };
+    const { deps } = setup({ agent37 });
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'already-started',
+      vmName: 'runbox-42',
+    });
+  });
+
+  test('skips a public repo without creating a VM', async () => {
+    const { agent37, deps } = setup();
+    const result = await handleQueued(deps, { ...queuedEvent, repoIsPublic: true });
+    expect(result).toEqual({ kind: 'skipped', reason: 'public-repo-blocked' });
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('counts live runbox VMs from Agent37 for the max-vms limit', async () => {
+    const { agent37, deps } = setup({ settings: { maxVms: 1 } });
+    await handleQueued(deps, queuedEvent);
+    const result = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
+    expect(result).toEqual({ kind: 'skipped', reason: 'max-vms' });
+    expect(agent37.created).toHaveLength(1);
+  });
+
+  test('ignores VMs whose name does not start with runbox- when counting', async () => {
+    const agent37 = fakeAgent37();
+    await agent37.createVm({
+      name: 'atlas-keep',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+      env: {},
+      metadata: {},
+      idempotencyKey: 'atlas-keep',
+    });
+    const { deps } = setup({ agent37, settings: { maxVms: 1 } });
+    expect((await handleQueued(deps, queuedEvent)).kind).toBe('started');
+  });
+
+  test('passes the job labels to the JIT config so GitHub routes the job', async () => {
+    const { jitCalls, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    expect(jitCalls).toEqual([{ name: 'runbox-42', labels: ['self-hosted', 'runbox'] }]);
+  });
+});
+
+describe('handleCompleted', () => {
+  test('deletes the VM and records minutes', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    const result = await handleCompleted(deps, {
+      job: {
+        id: 42,
+        startedAt: '2026-12-09T10:00:00Z',
+        completedAt: '2026-12-09T10:04:30Z',
+      },
+    });
+
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42', minutes: 5 });
+    expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
+  });
+
+  test('succeeds when the VM is already gone', async () => {
+    const { deps } = setup();
+    const result = await handleCompleted(deps, {
+      job: { id: 99, startedAt: null, completedAt: null },
+    });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0 });
+  });
+});

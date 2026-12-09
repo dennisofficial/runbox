@@ -1,0 +1,144 @@
+import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
+import { decideQueued } from '../core/decide';
+import type { RunnerSpec } from '../core/label';
+
+/** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
+
+/** Only instances whose name starts with this prefix belong to this deployment. */
+export const RUNBOX_VM_PREFIX = 'runbox-';
+
+export type ControllerSettings = {
+  maxVms: number;
+  allowPublicRepos: boolean;
+};
+
+export type ControllerDeps = {
+  github: {
+    generateJitConfig(input: {
+      installationId: number;
+      owner: string;
+      repo: string;
+      name: string;
+      labels: string[];
+    }): Promise<string>;
+  };
+  agent37: Agent37Port;
+  settings: ControllerSettings;
+  bootstrapScript: string;
+  now(): number;
+};
+
+export type QueuedEvent = {
+  installationId: number;
+  job: { id: number; labels: string[] };
+  repo: string;
+  repoIsPublic: boolean;
+};
+
+export type QueuedResult =
+  | { kind: 'started'; vmName: string; spec: RunnerSpec }
+  | { kind: 'already-started'; vmName: string }
+  | { kind: 'skipped'; reason: string };
+
+export const vmNameFor = (jobId: number): string => `${RUNBOX_VM_PREFIX}${jobId}`;
+
+/** Metadata lets reconcile read the job status back through the Agent37 list call. */
+const metadataFor = (
+  jobId: number,
+  repo: string,
+  installationId: number,
+): Record<string, string> => ({
+  runbox: '1',
+  job_id: String(jobId),
+  repo,
+  installation_id: String(installationId),
+});
+
+export async function handleQueued(
+  deps: ControllerDeps,
+  event: QueuedEvent,
+): Promise<QueuedResult> {
+  const vmName = vmNameFor(event.job.id);
+  const live = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
+  if (live.some((vm) => vm.name === vmName)) {
+    return { kind: 'already-started', vmName };
+  }
+
+  const decision = decideQueued({
+    job: event.job,
+    maxVms: deps.settings.maxVms,
+    allowPublicRepos: deps.settings.allowPublicRepos,
+    runningVmCount: live.length,
+    repoIsPublic: event.repoIsPublic,
+  });
+  if (decision.kind === 'skip') {
+    return { kind: 'skipped', reason: decision.reason };
+  }
+
+  const spec = decision.spec;
+  const [owner = '', repoName = ''] = event.repo.split('/');
+  const jit = await deps.github.generateJitConfig({
+    installationId: event.installationId,
+    owner,
+    repo: repoName,
+    name: vmName,
+    labels: event.job.labels,
+  });
+
+  let vm: Agent37Vm;
+  try {
+    vm = await deps.agent37.createVm({
+      name: vmName,
+      spec,
+      env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
+      metadata: metadataFor(event.job.id, event.repo, event.installationId),
+      idempotencyKey: vmName,
+    });
+  } catch (error) {
+    // A replayed create for the same job is not an error: the first attempt already started it.
+    if (error instanceof Agent37Error && error.status === 409) {
+      return { kind: 'already-started', vmName };
+    }
+    throw error;
+  }
+
+  const encoded = Buffer.from(deps.bootstrapScript, 'utf8').toString('base64');
+  const script = await deps.agent37.exec(
+    vm.id,
+    `echo ${encoded} | base64 -d > /tmp/runbox-bootstrap.sh && chmod 700 /tmp/runbox-bootstrap.sh && bash /tmp/runbox-bootstrap.sh`,
+  );
+  if (script.exitCode !== 0) {
+    throw new Error(`bootstrap failed for ${vmName}: ${script.stderr.slice(0, 500)}`);
+  }
+
+  return { kind: 'started', vmName, spec };
+}
+
+export type CompletedEvent = {
+  job: { id: number; startedAt: string | null; completedAt: string | null };
+};
+
+export type CompletedResult =
+  | { kind: 'deleted'; vmName: string; minutes: number }
+  | { kind: 'skipped'; reason: string };
+
+const minutesBetween = (startIso: string | null, endIso: string | null, now: number): number => {
+  const end = endIso === null ? now : Date.parse(endIso);
+  const start = startIso === null ? end : Date.parse(startIso);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return 0;
+  return Math.max(1, Math.round((end - start) / 60_000));
+};
+
+export async function handleCompleted(
+  deps: ControllerDeps,
+  event: CompletedEvent,
+): Promise<CompletedResult> {
+  const vmName = vmNameFor(event.job.id);
+  const vms = await deps.agent37.listVms({ prefix: vmName });
+  const vm = vms.find((candidate) => candidate.name === vmName);
+  if (vm !== undefined) {
+    await deps.agent37.deleteVm(vm.id);
+  }
+  const minutes = minutesBetween(event.job.startedAt, event.job.completedAt, deps.now());
+  return { kind: 'deleted', vmName, minutes };
+}

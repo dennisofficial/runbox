@@ -1,0 +1,48 @@
+import { createAgent37Client } from '../agent37/client';
+import type { Env } from '../env';
+import { createGithubApp, type GithubPort } from '../github/app';
+import { BOOTSTRAP_SCRIPT } from '../runner/bootstrap';
+import { type ControllerDeps, type ControllerSettings, handleQueued } from './on-workflow-job';
+import { createReconcile, type ReconcileDeps } from './reconcile';
+
+/** Builds the real adapters from env. Single tenant: one GitHub App, one Agent37 key. */
+
+export function createController(env: Env): {
+  deps: ControllerDeps;
+  github: GithubPort;
+  reconcile: ReturnType<typeof createReconcile>;
+} {
+  const github = createGithubApp({
+    appId: env.GITHUB_APP_ID,
+    privateKey: env.GITHUB_APP_PRIVATE_KEY,
+    webhookSecret: env.GITHUB_WEBHOOK_SECRET,
+  });
+  const agent37 = createAgent37Client({ apiKey: env.AGENT37_API_KEY });
+  const settings: ControllerSettings = {
+    maxVms: env.RUNBOX_MAX_VMS,
+    allowPublicRepos: env.RUNBOX_ALLOW_PUBLIC_REPOS,
+  };
+
+  const deps: ControllerDeps = {
+    github,
+    agent37,
+    settings,
+    bootstrapScript: BOOTSTRAP_SCRIPT,
+    now: () => Date.now(),
+  };
+
+  const reconcileDeps: ReconcileDeps = {
+    github,
+    agent37,
+    settings,
+    startQueued: (installationId, job) =>
+      handleQueued(deps, {
+        installationId,
+        job: { id: job.id, labels: job.labels },
+        repo: job.repo,
+        repoIsPublic: job.repoIsPublic,
+      }),
+  };
+
+  return { deps, github, reconcile: createReconcile(reconcileDeps) };
+}

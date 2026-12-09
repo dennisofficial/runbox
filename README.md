@@ -2,9 +2,11 @@
 
 GitHub Actions jobs run on one-job [Agent37](https://www.agent37.com) VMs.
 
-A repository installs the runbox GitHub App, writes `runs-on: ci` in a workflow, and runbox starts
-a fresh VM for that job, registers one just-in-time runner on it, and deletes the VM when the job
-ends. Each installation brings its own Agent37 API key. There is no billing and no shared capacity.
+## Purpose
+
+One runbox deployment serves one company. A company deploys its own copy in its own Vercel, registers its own GitHub App, and gives its own Agent37 API key. A repository writes `runs-on: runbox` in a workflow; runbox starts a fresh VM for that job, registers one just-in-time runner on it, and deletes the VM when the job ends.
+
+There is no database, no Redis, no dashboard and no auth. All settings are env. VM state lives in Agent37 instance metadata and job state comes from GitHub.
 
 ## How it works
 
@@ -13,63 +15,54 @@ flowchart LR
   GH["GitHub workflow_job queued"] --> WH["POST /api/github/webhook"]
   WH --> D{"decideQueued"}
   D -->|start| JIT["generate-jitconfig"]
-  JIT --> VM["Agent37 create ci-jobid"]
-  VM --> BOOT["exec bootstrap.sh"]
+  JIT --> VM["Agent37 create runbox-jobid with metadata"]
+  VM --> BOOT["exec bootstrap script"]
   BOOT --> RUN["one JIT runner takes the job"]
   GH2["workflow_job completed"] --> DEL["Agent37 delete"]
   CRON["cron every minute"] --> REC["reconcile: reap VMs, adopt lost queued jobs"]
 ```
 
-- A second `queued` event for the same job id does not create a second VM: the job row and the
-  `Idempotency-Key: job-<id>` header both guard it.
-- The VM is named `ci-<github job id>`.
-- Reconcile deletes a VM when its job completed, its job row is missing, it is older than six hours,
-  or no runner attached within ten minutes.
-- A job with an unsupported or malformed label is skipped and the skip reason is recorded.
+- The VM is named `runbox-<github job id>`. Instance metadata holds `{ runbox, job_id, repo, installation_id }`.
+- A second `queued` event for the same job id does not create a second VM: the name lookup and the `Idempotency-Key: runbox-<job id>` header both guard it. A create conflict counts as already started.
+- A `completed` event deletes `runbox-<job id>`; a delete `404` (already gone) is a success.
+- Reconcile lists the app's installations (normally one), lists the queued `runbox` jobs and starts those without a VM, and reaps VMs whose GitHub job completed or is missing, that are older than six hours, or that are still queued ten minutes after creation.
 
 ## `runs-on` syntax
 
-| Label                       | VM                                  |
-| --------------------------- | ----------------------------------- |
-| `ci`                        | defaults: 2 vCPU, 8 GB, 30 GB disk   |
-| `ci/cpu=4/mem=16/disk=60`   | any order, any subset of the keys    |
+| Label                         | VM                                 |
+| ----------------------------- | ---------------------------------- |
+| `runbox`                      | defaults: 4 vCPU, 8 GB, 30 GB disk |
+| `runbox/cpu=4/mem=16/disk=60` | any order, any subset of the keys  |
 
-The defaults and the limits follow the label spec: cpu 1..16, mem 1..64, disk 10..200. Agent37
-accepts only these shape families right now: 2/4, 4/8, 4/16, 4/32, 8/64, so a requested spec maps to
-the smallest shape that satisfies it. `ci` (2 vCPU, 8 GB) therefore runs on 4 vCPU / 8 GB.
+The defaults and limits: cpu 1..16, mem 1..64, disk 10..200. Agent37 accepts only these shape families: 2/4, 4/8, 4/16, 4/32, 8/64. A requested spec maps to the smallest shape that satisfies it, so `runbox` (4 vCPU, 8 GB) runs on 4 vCPU / 8 GB.
 
-Treat the runner as ephemeral and untrusted. Do not put Agent37 keys, the GitHub App private key or
-long-lived secrets on a runner.
+Limits: `RUNBOX_MAX_VMS` caps the number of live `runbox-*` VMs; a job above the cap is skipped. `RUNBOX_ALLOW_PUBLIC_REPOS` decides whether jobs from public repositories may run: when it is `false` they are skipped.
 
-## GitHub App setup
+Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the GitHub App private key or long-lived secrets on a runner.
 
-Create one GitHub App and install it on the repositories that need runners.
+## Deploy a copy
 
-- Permissions: **Administration: read and write** (JIT runner registration), **Actions: read**,
-  **Metadata: read**.
-- Webhook event: **Workflow job** (`workflow_job`). Webhook URL: `https://<deployment>/api/github/webhook`.
-- Installation rows (Agent37 key, max VMs, allow public repos) are added by the dashboard, which is a
-  later slice. Seed a row by hand until then:
-
-```sql
-insert into installations (id, account_login, agent37_key_ciphertext, max_vms, allow_public_repos, enabled)
-values (<installation id>, '<account>', '<v1:...>', 10, false, true);
-```
+1. Create a Vercel project from this repository. Set every env var below in the project.
+2. Register a GitHub App and install it on the repositories that need runners. Set the App id and private key as `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`.
+   - Permissions: **Administration: read and write** (JIT runner registration), **Actions: read** (job status and queued jobs), **Metadata: read**.
+   - Webhook event: **Workflow job** (`workflow_job`). Webhook URL: `https://<deployment>/api/github/webhook`. Set `GITHUB_WEBHOOK_SECRET` to the App's webhook secret.
+3. Set `AGENT37_API_KEY` to the company's Agent37 workspace key.
+4. Add a Vercel cron for `GET /api/cron/reconcile` every minute (already in `vercel.json`). Set `CRON_SECRET`; Vercel sends it as the bearer token.
+5. In a workflow, use `runs-on: runbox`.
 
 ## Environment
 
 Every value is required. There are no defaults: a missing value is a startup error.
 
-| Variable                  | Meaning                                                             |
-| ------------------------- | ------------------------------------------------------------------- |
-| `GITHUB_APP_ID`           | GitHub App id                                                       |
-| `GITHUB_APP_PRIVATE_KEY`  | App private key (PEM; `\n` escapes are accepted)                    |
-| `GITHUB_WEBHOOK_SECRET`   | Webhook signing secret                                              |
-| `DATABASE_URL`            | Neon Postgres connection string                                     |
-| `RUNBOX_ENCRYPTION_KEY`   | 32 random bytes, base64, for AES-256-GCM over each Agent37 key      |
-| `CRON_SECRET`             | Bearer token that Vercel cron sends to `/api/cron/reconcile`        |
-
-Create the encryption key with `openssl rand -base64 32`.
+| Variable                    | Meaning                                                      |
+| --------------------------- | ------------------------------------------------------------ |
+| `GITHUB_APP_ID`             | GitHub App id                                                |
+| `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)             |
+| `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                       |
+| `AGENT37_API_KEY`           | Agent37 workspace API key                                    |
+| `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                  |
+| `RUNBOX_ALLOW_PUBLIC_REPOS` | `true` or `false`: may jobs from public repositories run     |
+| `CRON_SECRET`               | Bearer token that Vercel cron sends to `/api/cron/reconcile` |
 
 ## Dev commands
 
@@ -82,20 +75,17 @@ bun run build     # next build
 bun run smoke     # live Agent37 check; needs AGENT37_API_KEY, creates and deletes one VM
 ```
 
-`bun run smoke` creates `ci-smoke-<timestamp>`, proves docker, downloads and verifies the pinned
-runner release, prints timings, and deletes the VM in a `finally` block.
+`bun run smoke` creates `runbox-smoke-<timestamp>`, reads its metadata back through the list call, proves docker, downloads and verifies the pinned runner release, prints timings, and deletes the VM in a `finally` block.
 
 ## Layout
 
-| Path                            | Contents                                             |
-| ------------------------------- | ---------------------------------------------------- |
-| `src/core/label.ts`             | `parseRunsOn`: labels to a runner spec, pure         |
-| `src/core/decide.ts`            | `decideQueued`, `decideReap`, pure                   |
-| `src/core/crypto.ts`            | AES-256-GCM for installation Agent37 keys            |
-| `src/agent37/client.ts`         | Agent37 control-plane client                         |
-| `src/github/app.ts`             | webhook verify, installation tokens, JIT, queued jobs |
-| `src/runner/bootstrap.sh`       | the script exec'd in the VM (and `bootstrap.ts` copy) |
-| `src/service/on-workflow-job.ts`| queued / completed orchestration                     |
-| `src/service/reconcile.ts`      | cron orchestration                                   |
-| `src/db/schema.ts`, `store.ts`  | Drizzle tables and the store adapter                 |
-| `app/api/**`                    | webhook and cron routes                              |
+| Path                             | Contents                                              |
+| -------------------------------- | ----------------------------------------------------- |
+| `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure          |
+| `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                    |
+| `src/agent37/client.ts`          | Agent37 control-plane client                          |
+| `src/github/app.ts`              | webhook verify, installation tokens, JIT, job status  |
+| `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy) |
+| `src/service/on-workflow-job.ts` | queued / completed orchestration                      |
+| `src/service/reconcile.ts`       | cron orchestration                                    |
+| `app/api/**`                     | webhook and cron routes                               |
