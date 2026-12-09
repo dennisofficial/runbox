@@ -35,7 +35,13 @@ const fakeAgent37 = (): FakeAgent37 => {
   };
 };
 
-const setup = (options: { settings?: Partial<ControllerSettings>; agent37?: FakeAgent37 } = {}) => {
+const setup = (
+  options: {
+    settings?: Partial<ControllerSettings>;
+    agent37?: FakeAgent37;
+    forkRun?: boolean;
+  } = {},
+) => {
   const agent37 = options.agent37 ?? fakeAgent37();
   const jitCalls: Array<{ name: string; labels: string[] }> = [];
   const settings: ControllerSettings = {
@@ -48,6 +54,9 @@ const setup = (options: { settings?: Partial<ControllerSettings>; agent37?: Fake
       async generateJitConfig(input) {
         jitCalls.push({ name: input.name, labels: input.labels });
         return 'JIT-CONFIG';
+      },
+      async isForkRun() {
+        return options.forkRun ?? false;
       },
     },
     agent37,
@@ -63,6 +72,7 @@ const queuedEvent = {
   job: { id: 42, labels: ['self-hosted', 'runbox'] },
   repo: 'acme/widgets',
   repoIsPublic: false,
+  runId: 900,
 };
 
 describe('handleQueued', () => {
@@ -118,6 +128,14 @@ describe('handleQueued', () => {
     const result = await handleQueued(deps, { ...queuedEvent, repoIsPublic: true });
     expect(result).toEqual({ kind: 'skipped', reason: 'public-repo-blocked' });
     expect(agent37.created).toHaveLength(0);
+  });
+
+  test('skips a job whose run comes from a fork without creating a VM', async () => {
+    const { agent37, jitCalls, deps } = setup({ forkRun: true });
+    const result = await handleQueued(deps, queuedEvent);
+    expect(result).toEqual({ kind: 'skipped', reason: 'fork' });
+    expect(agent37.created).toHaveLength(0);
+    expect(jitCalls).toHaveLength(0);
   });
 
   test('counts live runbox VMs from Agent37 for the max-vms limit', async () => {

@@ -21,6 +21,12 @@ export type ControllerDeps = {
       name: string;
       labels: string[];
     }): Promise<string>;
+    isForkRun(input: {
+      installationId: number;
+      owner: string;
+      repo: string;
+      runId: number;
+    }): Promise<boolean>;
   };
   agent37: Agent37Port;
   settings: ControllerSettings;
@@ -33,6 +39,7 @@ export type QueuedEvent = {
   job: { id: number; labels: string[] };
   repo: string;
   repoIsPublic: boolean;
+  runId: number;
 };
 
 export type QueuedResult =
@@ -64,19 +71,26 @@ export async function handleQueued(
     return { kind: 'already-started', vmName };
   }
 
+  const [owner = '', repoName = ''] = event.repo.split('/');
+  const runFromFork = await deps.github.isForkRun({
+    installationId: event.installationId,
+    owner,
+    repo: repoName,
+    runId: event.runId,
+  });
   const decision = decideQueued({
     job: event.job,
     maxVms: deps.settings.maxVms,
     allowPublicRepos: deps.settings.allowPublicRepos,
     runningVmCount: live.length,
     repoIsPublic: event.repoIsPublic,
+    runFromFork,
   });
   if (decision.kind === 'skip') {
     return { kind: 'skipped', reason: decision.reason };
   }
 
   const spec = decision.spec;
-  const [owner = '', repoName = ''] = event.repo.split('/');
   const jit = await deps.github.generateJitConfig({
     installationId: event.installationId,
     owner,

@@ -20,7 +20,7 @@ export type ReconcileDeps = {
   settings: ControllerSettings;
   startQueued(
     installationId: number,
-    job: { id: number; labels: string[]; repo: string; repoIsPublic: boolean },
+    job: { id: number; labels: string[]; repo: string; repoIsPublic: boolean; runId: number },
   ): Promise<QueuedResult>;
 };
 
@@ -99,6 +99,7 @@ async function adoptQueuedJobs(
         labels: job.labels,
         repo: `${job.owner}/${job.repo}`,
         repoIsPublic: job.repoIsPublic,
+        runId: job.runId,
       });
       if (result.kind === 'started') summary.started += 1;
     } catch (error) {

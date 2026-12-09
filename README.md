@@ -25,6 +25,7 @@ flowchart LR
 - The VM is named `runbox-<github job id>`. Instance metadata holds `{ runbox, job_id, repo, installation_id }`.
 - A second `queued` event for the same job id does not create a second VM: the name lookup and the `Idempotency-Key: runbox-<job id>` header both guard it. A create conflict counts as already started.
 - A `completed` event deletes `runbox-<job id>`; a delete `404` (already gone) is a success.
+- A queued job whose workflow run comes from a fork is skipped with reason `fork`: runbox never starts a VM for a fork's pull request.
 - Reconcile lists the app's installations (normally one), lists the queued `runbox` jobs and starts those without a VM, and reaps VMs whose GitHub job completed or is missing, that are older than six hours, or that are still queued ten minutes after creation.
 
 ## `runs-on` syntax
@@ -49,6 +50,21 @@ Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the Git
 3. Set `AGENT37_API_KEY` to the company's Agent37 workspace key.
 4. Add a Vercel cron for `GET /api/cron/reconcile` every minute (already in `vercel.json`). Set `CRON_SECRET`; Vercel sends it as the bearer token.
 5. In a workflow, use `runs-on: runbox`.
+
+## Register the GitHub App
+
+`scripts/register-app.ts` runs the GitHub App manifest flow once per deployment. It serves a form, GitHub creates the App with the right permissions and webhook, and the credentials are written to `OUT_FILE` with mode `0600`.
+
+```bash
+PORT=3000 \
+PUBLIC_URL=https://<deployment> \
+WEBHOOK_URL=https://<deployment>/api/github/webhook \
+APP_NAME=runbox \
+OUT_FILE=/tmp/runbox-app.json \
+bun run register-app
+```
+
+Open `PUBLIC_URL/` and click **Create GitHub App**, then install it on the repositories that need runners. For an organization App, set `GITHUB_ORG` to the org name. The script writes `{ id, slug, html_url, pem, webhook_secret, client_id, client_secret }`: set `GITHUB_APP_ID` from `id`, `GITHUB_APP_PRIVATE_KEY` from `pem` and `GITHUB_WEBHOOK_SECRET` from `webhook_secret`, then delete the file.
 
 ## Environment
 
@@ -85,6 +101,8 @@ bun run smoke     # live Agent37 check; needs AGENT37_API_KEY, creates and delet
 | `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                    |
 | `src/agent37/client.ts`          | Agent37 control-plane client                          |
 | `src/github/app.ts`              | webhook verify, installation tokens, JIT, job status  |
+| `src/register/manifest.ts`       | App manifest and register env, pure                   |
+| `scripts/register-app.ts`        | one-shot GitHub App manifest flow server              |
 | `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy) |
 | `src/service/on-workflow-job.ts` | queued / completed orchestration                      |
 | `src/service/reconcile.ts`       | cron orchestration                                    |

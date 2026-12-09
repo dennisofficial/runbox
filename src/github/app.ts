@@ -1,7 +1,7 @@
 import { App } from '@octokit/app';
 import { Webhooks } from '@octokit/webhooks';
 import { z } from 'zod';
-import type { JobLifecycle } from '../core/decide';
+import { isForkRun as forkRun, type JobLifecycle } from '../core/decide';
 
 /** GitHub side: webhook signature check, installation tokens, JIT runner config, queued jobs. */
 
@@ -11,6 +11,7 @@ export type GithubJob = {
   owner: string;
   repo: string;
   repoIsPublic: boolean;
+  runId: number;
 };
 
 export type GithubPort = {
@@ -25,6 +26,12 @@ export type GithubPort = {
     name: string;
     labels: string[];
   }): Promise<string>;
+  isForkRun(input: {
+    installationId: number;
+    owner: string;
+    repo: string;
+    runId: number;
+  }): Promise<boolean>;
   listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
   getJobStatus(input: {
     installationId: number;
@@ -82,6 +89,10 @@ const jobDetailSchema = z.object({
 
 const installationsSchema = z.array(z.object({ id: z.number() }));
 
+const runSchema = z.object({
+  head_repository: z.object({ full_name: z.string() }).nullish(),
+});
+
 /** One queued run page is enough for the controller: a busy repo refills on the next minute. */
 const QUEUED_RUN_PAGE = 20;
 
@@ -114,6 +125,20 @@ export function createGithubApp(input: {
       return jitResponseSchema.parse(response.data).encoded_jit_config;
     },
 
+    async isForkRun({ installationId, owner, repo, runId }) {
+      const octokit = await octokitFor(installationId);
+      const response = await octokit.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}', {
+        owner,
+        repo,
+        run_id: runId,
+      });
+      const headRepository = runSchema.parse(response.data).head_repository ?? null;
+      return forkRun({
+        headRepositoryFullName: headRepository === null ? null : headRepository.full_name,
+        repoFullName: `${owner}/${repo}`,
+      });
+    },
+
     async listQueuedJobs({ installationId }) {
       const octokit = await octokitFor(installationId);
       const reposResponse = await octokit.request('GET /installation/repositories', {
@@ -143,6 +168,7 @@ export function createGithubApp(input: {
               owner,
               repo: repo.name,
               repoIsPublic: !repo.private,
+              runId: run.id,
             });
           }
         }

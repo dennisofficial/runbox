@@ -34,6 +34,7 @@ const setup = (options: {
     owner: string;
     repo: string;
     repoIsPublic: boolean;
+    runId: number;
   }>;
 }) => {
   const agent37 = fakeAgent37(options.vms ?? []);
@@ -120,7 +121,16 @@ describe('reconcile', () => {
 
   test('adopts queued jobs with no VM', async () => {
     const { started, deps } = setup({
-      queued: [{ id: 55, labels: ['runbox'], owner: 'acme', repo: 'widgets', repoIsPublic: false }],
+      queued: [
+        {
+          id: 55,
+          labels: ['runbox'],
+          owner: 'acme',
+          repo: 'widgets',
+          repoIsPublic: false,
+          runId: 900,
+        },
+      ],
     });
     const summary = await createReconcile(deps)(NOW);
     expect(started).toEqual([55]);

@@ -16,6 +16,7 @@ const payloadSchema = z.object({
   }),
   workflow_job: z.object({
     id: z.number(),
+    run_id: z.number(),
     labels: z.array(z.string()),
     status: z.string(),
     started_at: z.string().nullable().optional(),
@@ -57,6 +58,7 @@ export async function POST(request: Request): Promise<Response> {
       job: { id: payload.workflow_job.id, labels: payload.workflow_job.labels },
       repo,
       repoIsPublic: !payload.repository.private,
+      runId: payload.workflow_job.run_id,
     });
     return Response.json(result);
   }
