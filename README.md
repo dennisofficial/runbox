@@ -29,10 +29,10 @@ flowchart LR
 
 ## `runs-on` syntax
 
-| Label                       | VM                                  |
-| --------------------------- | ----------------------------------- |
-| `ci`                        | defaults: 2 vCPU, 8 GB, 30 GB disk   |
-| `ci/cpu=4/mem=16/disk=60`   | any order, any subset of the keys    |
+| Label                     | VM                                 |
+| ------------------------- | ---------------------------------- |
+| `ci`                      | defaults: 2 vCPU, 8 GB, 30 GB disk |
+| `ci/cpu=4/mem=16/disk=60` | any order, any subset of the keys  |
 
 The defaults and the limits follow the label spec: cpu 1..16, mem 1..64, disk 10..200. Agent37
 accepts only these shape families right now: 2/4, 4/8, 4/16, 4/32, 8/64, so a requested spec maps to
@@ -60,14 +60,14 @@ values (<installation id>, '<account>', '<v1:...>', 10, false, true);
 
 Every value is required. There are no defaults: a missing value is a startup error.
 
-| Variable                  | Meaning                                                             |
-| ------------------------- | ------------------------------------------------------------------- |
-| `GITHUB_APP_ID`           | GitHub App id                                                       |
-| `GITHUB_APP_PRIVATE_KEY`  | App private key (PEM; `\n` escapes are accepted)                    |
-| `GITHUB_WEBHOOK_SECRET`   | Webhook signing secret                                              |
-| `DATABASE_URL`            | Neon Postgres connection string                                     |
-| `RUNBOX_ENCRYPTION_KEY`   | 32 random bytes, base64, for AES-256-GCM over each Agent37 key      |
-| `CRON_SECRET`             | Bearer token that Vercel cron sends to `/api/cron/reconcile`        |
+| Variable                 | Meaning                                                        |
+| ------------------------ | -------------------------------------------------------------- |
+| `GITHUB_APP_ID`          | GitHub App id                                                  |
+| `GITHUB_APP_PRIVATE_KEY` | App private key (PEM; `\n` escapes are accepted)               |
+| `GITHUB_WEBHOOK_SECRET`  | Webhook signing secret                                         |
+| `DATABASE_URL`           | Neon Postgres connection string                                |
+| `RUNBOX_ENCRYPTION_KEY`  | 32 random bytes, base64, for AES-256-GCM over each Agent37 key |
+| `CRON_SECRET`            | Bearer token that Vercel cron sends to `/api/cron/reconcile`   |
 
 Create the encryption key with `openssl rand -base64 32`.
 
@@ -87,15 +87,15 @@ runner release, prints timings, and deletes the VM in a `finally` block.
 
 ## Layout
 
-| Path                            | Contents                                             |
-| ------------------------------- | ---------------------------------------------------- |
-| `src/core/label.ts`             | `parseRunsOn`: labels to a runner spec, pure         |
-| `src/core/decide.ts`            | `decideQueued`, `decideReap`, pure                   |
-| `src/core/crypto.ts`            | AES-256-GCM for installation Agent37 keys            |
-| `src/agent37/client.ts`         | Agent37 control-plane client                         |
-| `src/github/app.ts`             | webhook verify, installation tokens, JIT, queued jobs |
-| `src/runner/bootstrap.sh`       | the script exec'd in the VM (and `bootstrap.ts` copy) |
-| `src/service/on-workflow-job.ts`| queued / completed orchestration                     |
-| `src/service/reconcile.ts`      | cron orchestration                                   |
-| `src/db/schema.ts`, `store.ts`  | Drizzle tables and the store adapter                 |
-| `app/api/**`                    | webhook and cron routes                              |
+| Path                             | Contents                                              |
+| -------------------------------- | ----------------------------------------------------- |
+| `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure          |
+| `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                    |
+| `src/core/crypto.ts`             | AES-256-GCM for installation Agent37 keys             |
+| `src/agent37/client.ts`          | Agent37 control-plane client                          |
+| `src/github/app.ts`              | webhook verify, installation tokens, JIT, queued jobs |
+| `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy) |
+| `src/service/on-workflow-job.ts` | queued / completed orchestration                      |
+| `src/service/reconcile.ts`       | cron orchestration                                    |
+| `src/db/schema.ts`, `store.ts`   | Drizzle tables and the store adapter                  |
+| `app/api/**`                     | webhook and cron routes                               |

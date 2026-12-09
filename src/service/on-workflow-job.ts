@@ -202,8 +202,10 @@ export async function handleCompleted(
     }
   }
 
+  const recordStartedAt = record?.startedAt ?? null;
   const minutes = minutesBetween(
-    event.job.startedAt ?? (record === null ? null : new Date(record.startedAt ?? 0).toISOString()),
+    event.job.startedAt ??
+      (recordStartedAt === null ? null : new Date(recordStartedAt).toISOString()),
     event.job.completedAt,
     deps.now(),
   );
