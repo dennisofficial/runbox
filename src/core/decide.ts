@@ -9,7 +9,19 @@ export type QueuedJob = {
 
 export type QueuedDecision =
   | { kind: 'start'; spec: RunnerSpec }
-  | { kind: 'skip'; reason: 'no-label' | 'public-repo-blocked' | 'max-vms' };
+  | { kind: 'skip'; reason: 'fork' | 'no-label' | 'public-repo-blocked' | 'max-vms' };
+
+/**
+ * A run is from a fork when its head repository is not this repository. GitHub sends a null
+ * head_repository for a deleted fork; treat that as a fork too.
+ */
+export function isForkRun(input: {
+  headRepositoryFullName: string | null;
+  repoFullName: string;
+}): boolean {
+  if (input.headRepositoryFullName === null) return true;
+  return input.headRepositoryFullName.toLowerCase() !== input.repoFullName.toLowerCase();
+}
 
 export function decideQueued(input: {
   job: QueuedJob;
@@ -17,7 +29,9 @@ export function decideQueued(input: {
   allowPublicRepos: boolean;
   runningVmCount: number;
   repoIsPublic: boolean;
+  runFromFork: boolean;
 }): QueuedDecision {
+  if (input.runFromFork) return { kind: 'skip', reason: 'fork' };
   const spec = parseRunsOn(input.job.labels);
   if (spec === null) return { kind: 'skip', reason: 'no-label' };
   if (input.repoIsPublic && !input.allowPublicRepos) {

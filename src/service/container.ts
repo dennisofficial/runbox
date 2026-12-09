@@ -41,6 +41,7 @@ export function createController(env: Env): {
         job: { id: job.id, labels: job.labels },
         repo: job.repo,
         repoIsPublic: job.repoIsPublic,
+        runId: job.runId,
       }),
   };
 

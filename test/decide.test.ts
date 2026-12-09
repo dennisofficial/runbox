@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { decideQueued, decideReap, type VmWithJob } from '../src/core/decide';
+import { decideQueued, decideReap, isForkRun, type VmWithJob } from '../src/core/decide';
 
 const base = {
   job: { id: 1, labels: ['self-hosted', 'runbox'] },
@@ -7,6 +7,7 @@ const base = {
   allowPublicRepos: false,
   runningVmCount: 0,
   repoIsPublic: false,
+  runFromFork: false,
 };
 
 describe('decideQueued', () => {
@@ -62,6 +63,41 @@ describe('decideQueued', () => {
         runningVmCount: 99,
       }),
     ).toEqual({ kind: 'skip', reason: 'no-label' });
+  });
+
+  test('skips a run from a fork before any other check', () => {
+    expect(
+      decideQueued({
+        ...base,
+        runFromFork: true,
+        repoIsPublic: true,
+        runningVmCount: 99,
+      }),
+    ).toEqual({ kind: 'skip', reason: 'fork' });
+  });
+});
+
+describe('isForkRun', () => {
+  test('is not a fork when the head repository is the same repo', () => {
+    expect(
+      isForkRun({ headRepositoryFullName: 'acme/widgets', repoFullName: 'acme/widgets' }),
+    ).toBe(false);
+  });
+
+  test('compares full names case-insensitively', () => {
+    expect(
+      isForkRun({ headRepositoryFullName: 'Acme/Widgets', repoFullName: 'acme/widgets' }),
+    ).toBe(false);
+  });
+
+  test('is a fork when the head repository is a different repo', () => {
+    expect(
+      isForkRun({ headRepositoryFullName: 'stranger/widgets', repoFullName: 'acme/widgets' }),
+    ).toBe(true);
+  });
+
+  test('treats a missing head repository as a fork', () => {
+    expect(isForkRun({ headRepositoryFullName: null, repoFullName: 'acme/widgets' })).toBe(true);
   });
 });
 
