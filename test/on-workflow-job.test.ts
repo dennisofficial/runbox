@@ -1,50 +1,24 @@
 import { describe, expect, test } from 'bun:test';
-import type { Agent37Port, Agent37Vm } from '../src/agent37/client';
+import { Agent37Error, type Agent37Port, type Agent37Vm } from '../src/agent37/client';
 import {
   type ControllerDeps,
+  type ControllerSettings,
   handleCompleted,
   handleQueued,
-  type InstallationRecord,
-  type JobRecord,
 } from '../src/service/on-workflow-job';
 
-class FakeStore {
-  installations = new Map<number, InstallationRecord>();
-  jobs = new Map<number, JobRecord>();
+type Created = { name: string; env: Record<string, string>; metadata: Record<string, string> };
 
-  async getInstallation(id: number) {
-    return this.installations.get(id) ?? null;
-  }
-  async countRunningVms(installationId: number) {
-    return [...this.jobs.values()].filter(
-      (job) =>
-        job.installationId === installationId &&
-        (job.status === 'starting' || job.status === 'running'),
-    ).length;
-  }
-  async getJob(jobId: number) {
-    return this.jobs.get(jobId) ?? null;
-  }
-  async saveJob(record: JobRecord) {
-    this.jobs.set(record.jobId, record);
-  }
-  async updateJob(jobId: number, patch: Partial<JobRecord>) {
-    const current = this.jobs.get(jobId);
-    if (current === undefined) throw new Error(`no job ${jobId}`);
-    this.jobs.set(jobId, { ...current, ...patch });
-  }
-}
-
-type FakeAgent37 = Agent37Port & { created: Array<{ name: string; env: Record<string, string> }> };
+type FakeAgent37 = Agent37Port & { created: Created[] };
 
 const fakeAgent37 = (): FakeAgent37 => {
-  const created: Array<{ name: string; env: Record<string, string> }> = [];
+  const created: Created[] = [];
   const vms: Agent37Vm[] = [];
   return {
     created,
-    async createVm({ name, env }) {
-      created.push({ name, env });
-      const vm = { id: `vm-${name}`, name, status: 'running', createdAt: 0 };
+    async createVm({ name, env, metadata }) {
+      created.push({ name, env, metadata });
+      const vm = { id: `vm-${name}`, name, status: 'running', createdAt: 0, metadata };
       vms.push(vm);
       return vm;
     },
@@ -55,24 +29,20 @@ const fakeAgent37 = (): FakeAgent37 => {
       const index = vms.findIndex((vm) => vm.id === id);
       if (index >= 0) vms.splice(index, 1);
     },
-    async listVms() {
-      return [...vms];
+    async listVms({ prefix }) {
+      return vms.filter((vm) => vm.name.startsWith(prefix));
     },
   };
 };
 
-const setup = (options: { installation?: InstallationRecord | null } = {}) => {
-  const store = new FakeStore();
-  const installation: InstallationRecord = options.installation ?? {
-    id: 7,
-    agent37KeyCiphertext: 'v1:key',
+const setup = (options: { settings?: Partial<ControllerSettings>; agent37?: FakeAgent37 } = {}) => {
+  const agent37 = options.agent37 ?? fakeAgent37();
+  const jitCalls: Array<{ name: string; labels: string[] }> = [];
+  const settings: ControllerSettings = {
     maxVms: 10,
     allowPublicRepos: false,
-    enabled: true,
+    ...options.settings,
   };
-  if (options.installation !== null) store.installations.set(installation.id, installation);
-  const agent37 = fakeAgent37();
-  const jitCalls: Array<{ name: string; labels: string[] }> = [];
   const deps: ControllerDeps = {
     github: {
       async generateJitConfig(input) {
@@ -80,36 +50,45 @@ const setup = (options: { installation?: InstallationRecord | null } = {}) => {
         return 'JIT-CONFIG';
       },
     },
-    agent37For: () => agent37,
-    store,
+    agent37,
+    settings,
     bootstrapScript: '#!/usr/bin/env bash\necho hi\n',
     now: () => 1_000_000,
   };
-  return { store, agent37, jitCalls, deps };
+  return { agent37, jitCalls, deps };
 };
 
 const queuedEvent = {
   installationId: 7,
-  job: { id: 42, labels: ['self-hosted', 'ci'] },
+  job: { id: 42, labels: ['self-hosted', 'runbox'] },
   repo: 'acme/widgets',
   repoIsPublic: false,
 };
 
 describe('handleQueued', () => {
-  test('creates one VM named ci-<job id>, generates JIT config, runs bootstrap', async () => {
-    const { store, agent37, deps } = setup();
+  test('creates one VM named runbox-<job id>, generates JIT config, runs bootstrap', async () => {
+    const { agent37, deps } = setup();
     const result = await handleQueued(deps, queuedEvent);
 
     expect(result).toEqual({
       kind: 'started',
-      vmName: 'ci-42',
-      spec: { cpu: 2, mem: 8, disk: 30 },
+      vmName: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
     });
     expect(agent37.created).toHaveLength(1);
-    expect(agent37.created[0]?.name).toBe('ci-42');
+    expect(agent37.created[0]?.name).toBe('runbox-42');
     expect(agent37.created[0]?.env.RUNBOX_JIT).toBe('JIT-CONFIG');
-    expect(store.jobs.get(42)?.status).toBe('running');
-    expect(store.jobs.get(42)?.startedAt).toBe(1_000_000);
+  });
+
+  test('sets instance metadata so reconcile can read the job back', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    expect(agent37.created[0]?.metadata).toEqual({
+      runbox: '1',
+      job_id: '42',
+      repo: 'acme/widgets',
+      installation_id: '7',
+    });
   });
 
   test('is idempotent: a second queued does not create a second VM', async () => {
@@ -117,80 +96,66 @@ describe('handleQueued', () => {
     await handleQueued(deps, queuedEvent);
     const second = await handleQueued(deps, queuedEvent);
 
-    expect(second).toEqual({ kind: 'already-started', vmName: 'ci-42' });
+    expect(second).toEqual({ kind: 'already-started', vmName: 'runbox-42' });
     expect(agent37.created).toHaveLength(1);
   });
 
-  test('retries a skipped job when the settings change', async () => {
-    const { store, deps } = setup();
-    store.jobs.set(42, {
-      jobId: 42,
-      installationId: 7,
-      repo: 'acme/widgets',
-      vmName: '',
-      spec: { cpu: 0, mem: 0, disk: 0 },
-      status: 'skipped',
-      skipReason: 'max-vms',
-      queuedAt: 0,
-      startedAt: null,
-      completedAt: null,
-      minutes: null,
-    });
-    const result = await handleQueued(deps, queuedEvent);
-    expect(result.kind).toBe('started');
-  });
-
-  test('writes a skipped job row with the reason and creates nothing', async () => {
-    const { store, agent37, deps } = setup({ installation: null });
-    const result = await handleQueued(deps, queuedEvent);
-
-    expect(result).toEqual({ kind: 'skipped', reason: 'installation-disabled' });
-    expect(agent37.created).toHaveLength(0);
-    expect(store.jobs.get(42)).toMatchObject({
-      status: 'skipped',
-      skipReason: 'installation-disabled',
-      vmName: '',
+  test('treats a create conflict (409) as already started', async () => {
+    const agent37 = fakeAgent37();
+    agent37.listVms = async () => [];
+    agent37.createVm = async () => {
+      throw new Agent37Error('agent37 create runbox-42 -> 409', 409);
+    };
+    const { deps } = setup({ agent37 });
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'already-started',
+      vmName: 'runbox-42',
     });
   });
 
-  test('skips a public repo and records public-repo-blocked', async () => {
-    const { store, agent37, deps } = setup();
+  test('skips a public repo without creating a VM', async () => {
+    const { agent37, deps } = setup();
     const result = await handleQueued(deps, { ...queuedEvent, repoIsPublic: true });
     expect(result).toEqual({ kind: 'skipped', reason: 'public-repo-blocked' });
     expect(agent37.created).toHaveLength(0);
-    expect(store.jobs.get(42)?.skipReason).toBe('public-repo-blocked');
   });
 
-  test('skips at max-vms', async () => {
-    const { store, agent37, deps } = setup({
-      installation: {
-        id: 7,
-        agent37KeyCiphertext: 'v1:key',
-        maxVms: 1,
-        allowPublicRepos: false,
-        enabled: true,
-      },
-    });
+  test('counts live runbox VMs from Agent37 for the max-vms limit', async () => {
+    const { agent37, deps } = setup({ settings: { maxVms: 1 } });
     await handleQueued(deps, queuedEvent);
-    const result = await handleQueued(deps, { ...queuedEvent, job: { id: 43, labels: ['ci'] } });
+    const result = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
     expect(result).toEqual({ kind: 'skipped', reason: 'max-vms' });
     expect(agent37.created).toHaveLength(1);
-    expect(store.jobs.get(43)?.skipReason).toBe('max-vms');
+  });
+
+  test('ignores VMs whose name does not start with runbox- when counting', async () => {
+    const agent37 = fakeAgent37();
+    await agent37.createVm({
+      name: 'atlas-keep',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+      env: {},
+      metadata: {},
+      idempotencyKey: 'atlas-keep',
+    });
+    const { deps } = setup({ agent37, settings: { maxVms: 1 } });
+    expect((await handleQueued(deps, queuedEvent)).kind).toBe('started');
   });
 
   test('passes the job labels to the JIT config so GitHub routes the job', async () => {
     const { jitCalls, deps } = setup();
     await handleQueued(deps, queuedEvent);
-    expect(jitCalls).toEqual([{ name: 'ci-42', labels: ['self-hosted', 'ci'] }]);
+    expect(jitCalls).toEqual([{ name: 'runbox-42', labels: ['self-hosted', 'runbox'] }]);
   });
 });
 
 describe('handleCompleted', () => {
   test('deletes the VM and records minutes', async () => {
-    const { store, agent37, deps } = setup();
+    const { agent37, deps } = setup();
     await handleQueued(deps, queuedEvent);
     const result = await handleCompleted(deps, {
-      installationId: 7,
       job: {
         id: 42,
         startedAt: '2026-12-09T10:00:00Z',
@@ -198,34 +163,15 @@ describe('handleCompleted', () => {
       },
     });
 
-    expect(result).toEqual({ kind: 'deleted', vmName: 'ci-42', minutes: 5 });
-    expect(await agent37.listVms({ prefix: 'ci-' })).toHaveLength(0);
-    expect(store.jobs.get(42)).toMatchObject({ status: 'completed', minutes: 5 });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42', minutes: 5 });
+    expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
   });
 
-  test('deletes the VM even when the job row is missing', async () => {
-    const { agent37, deps } = setup();
-    await agent37.createVm({
-      name: 'ci-99',
-      spec: { cpu: 2, mem: 8, disk: 30 },
-      env: {},
-      idempotencyKey: 'job-99',
-    });
+  test('succeeds when the VM is already gone', async () => {
+    const { deps } = setup();
     const result = await handleCompleted(deps, {
-      installationId: 7,
       job: { id: 99, startedAt: null, completedAt: null },
     });
-    expect(result).toEqual({ kind: 'deleted', vmName: 'ci-99', minutes: 0 });
-    expect(await agent37.listVms({ prefix: 'ci-' })).toHaveLength(0);
-  });
-
-  test('does nothing when the installation is unknown', async () => {
-    const { deps } = setup({ installation: null });
-    expect(
-      await handleCompleted(deps, {
-        installationId: 7,
-        job: { id: 42, startedAt: null, completedAt: null },
-      }),
-    ).toEqual({ kind: 'skipped', reason: 'installation-disabled' });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0 });
   });
 });

@@ -1,6 +1,7 @@
 import { App } from '@octokit/app';
 import { Webhooks } from '@octokit/webhooks';
 import { z } from 'zod';
+import type { JobLifecycle } from '../core/decide';
 
 /** GitHub side: webhook signature check, installation tokens, JIT runner config, queued jobs. */
 
@@ -25,6 +26,13 @@ export type GithubPort = {
     labels: string[];
   }): Promise<string>;
   listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
+  getJobStatus(input: {
+    installationId: number;
+    owner: string;
+    repo: string;
+    jobId: number;
+  }): Promise<JobLifecycle>;
+  listInstallations(): Promise<number[]>;
 };
 
 export type WebhookVerifier = GithubPort['verifyWebhook'];
@@ -67,6 +75,12 @@ const jobSchema = z.object({
 const jobsSchema = z.object({
   jobs: z.array(jobSchema),
 });
+
+const jobDetailSchema = z.object({
+  status: z.string(),
+});
+
+const installationsSchema = z.array(z.object({ id: z.number() }));
 
 /** One queued run page is enough for the controller: a busy repo refills on the next minute. */
 const QUEUED_RUN_PAGE = 20;
@@ -134,6 +148,29 @@ export function createGithubApp(input: {
         }
       }
       return queued;
+    },
+
+    async getJobStatus({ installationId, owner, repo, jobId }) {
+      const octokit = await octokitFor(installationId);
+      try {
+        const response = await octokit.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}', {
+          owner,
+          repo,
+          job_id: jobId,
+        });
+        const status = jobDetailSchema.parse(response.data).status;
+        if (status === 'completed') return 'completed';
+        if (status === 'in_progress') return 'in_progress';
+        return 'queued';
+      } catch (error) {
+        if ((error as { status?: number }).status === 404) return 'missing';
+        throw error;
+      }
+    },
+
+    async listInstallations() {
+      const response = await app.octokit.request('GET /app/installations', { per_page: 100 });
+      return installationsSchema.parse(response.data).map((installation) => installation.id);
     },
   };
 }

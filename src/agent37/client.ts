@@ -1,13 +1,14 @@
 import { z } from 'zod';
 import type { RunnerSpec } from '../core/label';
 
-/** Typed Agent37 control-plane client. One client per installation (one API key each). */
+/** Typed Agent37 control-plane client. One client per deployment (one API key from env). */
 
 export type Agent37Vm = {
   id: string;
   name: string;
   status: string;
   createdAt: number;
+  metadata?: Record<string, string>;
 };
 
 export type Agent37Port = {
@@ -15,6 +16,7 @@ export type Agent37Port = {
     name: string;
     spec: RunnerSpec;
     env: Record<string, string>;
+    metadata: Record<string, string>;
     idempotencyKey: string;
   }): Promise<Agent37Vm>;
   exec(id: string, command: string): Promise<{ exitCode: number; stdout: string; stderr: string }>;
@@ -22,9 +24,19 @@ export type Agent37Port = {
   listVms(input: { prefix: string }): Promise<Agent37Vm[]>;
 };
 
+export class Agent37Error extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'Agent37Error';
+  }
+}
+
 /**
  * The API accepts only these shape families (probed 2026-12-09). A requested spec maps to the
- * smallest shape that satisfies it, so the pure default of 2 vCPU / 8 GB lands on 4/8.
+ * smallest shape that satisfies it.
  */
 const SHAPES = [
   { cpu: 2, memory: 4, maxDisk: 60 },
@@ -47,6 +59,7 @@ const instanceSchema = z.object({
   name: z.string().nullable().optional(),
   status: z.string(),
   created: z.number().optional(),
+  metadata: z.record(z.string(), z.string()).nullish(),
 });
 
 const listSchema = z.object({ data: z.array(instanceSchema) });
@@ -62,6 +75,7 @@ const toVm = (input: z.infer<typeof instanceSchema>, fallbackName: string): Agen
   name: input.name ?? fallbackName,
   status: input.status,
   createdAt: (input.created ?? Math.floor(Date.now() / 1000)) * 1000,
+  metadata: input.metadata ?? undefined,
 });
 
 const RETRYABLE = (status: number) => status === 429 || status >= 500;
@@ -110,7 +124,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
   };
 
   return {
-    async createVm({ name, spec, env, idempotencyKey }) {
+    async createVm({ name, spec, env, metadata, idempotencyKey }) {
       const response = await request(
         'POST',
         '/instances',
@@ -120,6 +134,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
           region: 'us',
           resources: toResources(spec),
           name,
+          metadata,
           env,
           auto_sleep: false,
           network: 'allow-all',
@@ -127,7 +142,10 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
         { 'idempotency-key': idempotencyKey },
       );
       if (!response.ok) {
-        throw new Error(`agent37 create ${name} -> ${response.status} ${await response.text()}`);
+        throw new Agent37Error(
+          `agent37 create ${name} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
       }
       return toVm(instanceSchema.parse(await response.json()), name);
     },
@@ -135,7 +153,10 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     async exec(id, command) {
       const response = await request('POST', `/instances/${id}/exec`, { command });
       if (!response.ok) {
-        throw new Error(`agent37 exec ${id} -> ${response.status} ${await response.text()}`);
+        throw new Agent37Error(
+          `agent37 exec ${id} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
       }
       const parsed = execSchema.parse(await response.json());
       return { exitCode: parsed.exit_code, stdout: parsed.stdout, stderr: parsed.stderr };
@@ -144,14 +165,20 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     async deleteVm(id) {
       const response = await request('DELETE', `/instances/${id}`);
       if (!response.ok && response.status !== 404) {
-        throw new Error(`agent37 delete ${id} -> ${response.status} ${await response.text()}`);
+        throw new Agent37Error(
+          `agent37 delete ${id} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
       }
     },
 
     async listVms({ prefix }) {
       const response = await request('GET', '/instances?limit=200');
       if (!response.ok) {
-        throw new Error(`agent37 list -> ${response.status} ${await response.text()}`);
+        throw new Agent37Error(
+          `agent37 list -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
       }
       const parsed = listSchema.parse(await response.json());
       return parsed.data

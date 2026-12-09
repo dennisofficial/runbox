@@ -6,8 +6,9 @@ const envSchema = z.object({
   GITHUB_APP_ID: z.coerce.number().int().positive(),
   GITHUB_APP_PRIVATE_KEY: z.string().min(1),
   GITHUB_WEBHOOK_SECRET: z.string().min(1),
-  DATABASE_URL: z.string().min(1),
-  RUNBOX_ENCRYPTION_KEY: z.string().min(1),
+  AGENT37_API_KEY: z.string().min(1),
+  RUNBOX_MAX_VMS: z.coerce.number().int().positive(),
+  RUNBOX_ALLOW_PUBLIC_REPOS: z.enum(['true', 'false']).transform((value) => value === 'true'),
   CRON_SECRET: z.string().min(1),
 });
 

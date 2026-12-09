@@ -45,7 +45,10 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: 'invalid payload' }, { status: 400 });
   }
   const payload = parsed.data;
-  const installationId = payload.installation?.id ?? null;
+  if (payload.installation === null || payload.installation === undefined) {
+    return Response.json({ ignored: 'no-installation' });
+  }
+  const installationId = payload.installation.id;
   const repo = `${payload.repository.owner.login}/${payload.repository.name}`;
 
   if (payload.action === 'queued') {
@@ -60,7 +63,6 @@ export async function POST(request: Request): Promise<Response> {
 
   if (payload.action === 'completed') {
     const result = await handleCompleted(controller.deps, {
-      installationId,
       job: {
         id: payload.workflow_job.id,
         startedAt: payload.workflow_job.started_at ?? null,

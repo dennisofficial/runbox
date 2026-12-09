@@ -6,7 +6,8 @@ export type RunnerSpec = {
   disk: number;
 };
 
-export const DEFAULT_SPEC: RunnerSpec = { cpu: 2, mem: 8, disk: 30 };
+/** Agent37 has no 2 vCPU / 8 GB shape, so the default is the 4 vCPU / 8 GB one. */
+export const DEFAULT_SPEC: RunnerSpec = { cpu: 4, mem: 8, disk: 30 };
 
 const LIMITS = {
   cpu: { min: 1, max: 16 },
@@ -27,18 +28,20 @@ const parseInteger = (key: SpecKey, raw: string): number | null => {
 };
 
 /**
- * Returns the spec for the first `ci` label, or null when no label starts with `ci`
- * and when a `ci/...` label is malformed (unknown key, bad or out-of-range value).
+ * Returns the spec for the first `runbox` label, or null when no label starts with `runbox`
+ * and when a `runbox/...` label is malformed (unknown key, bad or out-of-range value).
  */
 export function parseRunsOn(labels: string[]): RunnerSpec | null {
-  const label = labels.find((candidate) => candidate === 'ci' || candidate.startsWith('ci/'));
+  const label = labels.find(
+    (candidate) => candidate === 'runbox' || candidate.startsWith('runbox/'),
+  );
   if (label === undefined) return null;
 
   const spec: RunnerSpec = { ...DEFAULT_SPEC };
-  if (label === 'ci') return spec;
+  if (label === 'runbox') return spec;
 
   const seen = new Set<SpecKey>();
-  for (const part of label.slice('ci/'.length).split('/')) {
+  for (const part of label.slice('runbox/'.length).split('/')) {
     const [key, value, ...rest] = part.split('=');
     if (key === undefined || value === undefined || rest.length > 0) return null;
     if (!isSpecKey(key)) return null;

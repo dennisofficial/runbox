@@ -1,39 +1,15 @@
-import type { Agent37Port } from '../agent37/client';
+import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
 import type { RunnerSpec } from '../core/label';
 
-/** Orchestration for `workflow_job` (queued / completed). Idempotent per job id. */
+/** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
 
-export type InstallationRecord = {
-  id: number;
-  agent37KeyCiphertext: string | null;
+/** Only instances whose name starts with this prefix belong to this deployment. */
+export const RUNBOX_VM_PREFIX = 'runbox-';
+
+export type ControllerSettings = {
   maxVms: number;
   allowPublicRepos: boolean;
-  enabled: boolean;
-};
-
-export type JobStatus = 'starting' | 'running' | 'completed' | 'skipped';
-
-export type JobRecord = {
-  jobId: number;
-  installationId: number;
-  repo: string;
-  vmName: string;
-  spec: RunnerSpec;
-  status: JobStatus;
-  skipReason: string | null;
-  queuedAt: number;
-  startedAt: number | null;
-  completedAt: number | null;
-  minutes: number | null;
-};
-
-export type JobStore = {
-  getInstallation(installationId: number): Promise<InstallationRecord | null>;
-  countRunningVms(installationId: number): Promise<number>;
-  getJob(jobId: number): Promise<JobRecord | null>;
-  saveJob(record: JobRecord): Promise<void>;
-  updateJob(jobId: number, patch: Partial<JobRecord>): Promise<void>;
 };
 
 export type ControllerDeps = {
@@ -46,14 +22,14 @@ export type ControllerDeps = {
       labels: string[];
     }): Promise<string>;
   };
-  agent37For(installation: InstallationRecord): Agent37Port;
-  store: JobStore;
+  agent37: Agent37Port;
+  settings: ControllerSettings;
   bootstrapScript: string;
   now(): number;
 };
 
 export type QueuedEvent = {
-  installationId: number | null;
+  installationId: number;
   job: { id: number; labels: string[] };
   repo: string;
   repoIsPublic: boolean;
@@ -64,76 +40,42 @@ export type QueuedResult =
   | { kind: 'already-started'; vmName: string }
   | { kind: 'skipped'; reason: string };
 
-export const vmNameFor = (jobId: number): string => `ci-${jobId}`;
+export const vmNameFor = (jobId: number): string => `${RUNBOX_VM_PREFIX}${jobId}`;
+
+/** Metadata lets reconcile read the job status back through the Agent37 list call. */
+const metadataFor = (
+  jobId: number,
+  repo: string,
+  installationId: number,
+): Record<string, string> => ({
+  runbox: '1',
+  job_id: String(jobId),
+  repo,
+  installation_id: String(installationId),
+});
 
 export async function handleQueued(
   deps: ControllerDeps,
   event: QueuedEvent,
 ): Promise<QueuedResult> {
-  const { store } = deps;
-  const existing = await store.getJob(event.job.id);
-  if (existing !== null && existing.status !== 'skipped' && existing.vmName !== '') {
-    return { kind: 'already-started', vmName: existing.vmName };
-  }
-  if (event.installationId === null) {
-    return { kind: 'skipped', reason: 'installation-disabled' };
+  const vmName = vmNameFor(event.job.id);
+  const live = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
+  if (live.some((vm) => vm.name === vmName)) {
+    return { kind: 'already-started', vmName };
   }
 
-  const installation = await store.getInstallation(event.installationId);
-  const runningVmCount = await store.countRunningVms(event.installationId);
   const decision = decideQueued({
     job: event.job,
-    installation:
-      installation === null
-        ? null
-        : {
-            enabled: installation.enabled,
-            maxVms: installation.maxVms,
-            allowPublicRepos: installation.allowPublicRepos,
-            agent37Key: installation.agent37KeyCiphertext,
-          },
-    runningVmCount,
+    maxVms: deps.settings.maxVms,
+    allowPublicRepos: deps.settings.allowPublicRepos,
+    runningVmCount: live.length,
     repoIsPublic: event.repoIsPublic,
   });
-
-  const vmName = vmNameFor(event.job.id);
-  const queuedAt = deps.now();
-
   if (decision.kind === 'skip') {
-    await store.saveJob({
-      jobId: event.job.id,
-      installationId: event.installationId,
-      repo: event.repo,
-      vmName: '',
-      spec: { cpu: 0, mem: 0, disk: 0 },
-      status: 'skipped',
-      skipReason: decision.reason,
-      queuedAt,
-      startedAt: null,
-      completedAt: null,
-      minutes: null,
-    });
     return { kind: 'skipped', reason: decision.reason };
-  }
-  if (installation === null) {
-    return { kind: 'skipped', reason: 'installation-disabled' };
   }
 
   const spec = decision.spec;
-  await store.saveJob({
-    jobId: event.job.id,
-    installationId: event.installationId,
-    repo: event.repo,
-    vmName,
-    spec,
-    status: 'starting',
-    skipReason: null,
-    queuedAt,
-    startedAt: null,
-    completedAt: null,
-    minutes: null,
-  });
-
   const [owner = '', repoName = ''] = event.repo.split('/');
   const jit = await deps.github.generateJitConfig({
     installationId: event.installationId,
@@ -142,16 +84,26 @@ export async function handleQueued(
     name: vmName,
     labels: event.job.labels,
   });
-  const agent37 = deps.agent37For(installation);
-  const vm = await agent37.createVm({
-    name: vmName,
-    spec,
-    env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
-    idempotencyKey: `job-${event.job.id}`,
-  });
+
+  let vm: Agent37Vm;
+  try {
+    vm = await deps.agent37.createVm({
+      name: vmName,
+      spec,
+      env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
+      metadata: metadataFor(event.job.id, event.repo, event.installationId),
+      idempotencyKey: vmName,
+    });
+  } catch (error) {
+    // A replayed create for the same job is not an error: the first attempt already started it.
+    if (error instanceof Agent37Error && error.status === 409) {
+      return { kind: 'already-started', vmName };
+    }
+    throw error;
+  }
 
   const encoded = Buffer.from(deps.bootstrapScript, 'utf8').toString('base64');
-  const script = await agent37.exec(
+  const script = await deps.agent37.exec(
     vm.id,
     `echo ${encoded} | base64 -d > /tmp/runbox-bootstrap.sh && chmod 700 /tmp/runbox-bootstrap.sh && bash /tmp/runbox-bootstrap.sh`,
   );
@@ -159,12 +111,10 @@ export async function handleQueued(
     throw new Error(`bootstrap failed for ${vmName}: ${script.stderr.slice(0, 500)}`);
   }
 
-  await store.updateJob(event.job.id, { status: 'running', startedAt: deps.now() });
   return { kind: 'started', vmName, spec };
 }
 
 export type CompletedEvent = {
-  installationId: number | null;
   job: { id: number; startedAt: string | null; completedAt: string | null };
 };
 
@@ -183,38 +133,12 @@ export async function handleCompleted(
   deps: ControllerDeps,
   event: CompletedEvent,
 ): Promise<CompletedResult> {
-  const { store } = deps;
-  if (event.installationId === null) return { kind: 'skipped', reason: 'installation-disabled' };
-  const installation = await store.getInstallation(event.installationId);
-  if (installation === null) return { kind: 'skipped', reason: 'installation-disabled' };
-
   const vmName = vmNameFor(event.job.id);
-  const record = await store.getJob(event.job.id);
-  const agent37 = deps.agent37For(installation);
-
-  const vms = await agent37.listVms({ prefix: vmName });
+  const vms = await deps.agent37.listVms({ prefix: vmName });
   const vm = vms.find((candidate) => candidate.name === vmName);
   if (vm !== undefined) {
-    try {
-      await agent37.deleteVm(vm.id);
-    } catch (error) {
-      throw new Error(`delete ${vmName} failed: ${(error as Error).message}`);
-    }
+    await deps.agent37.deleteVm(vm.id);
   }
-
-  const recordStartedAt = record?.startedAt ?? null;
-  const minutes = minutesBetween(
-    event.job.startedAt ??
-      (recordStartedAt === null ? null : new Date(recordStartedAt).toISOString()),
-    event.job.completedAt,
-    deps.now(),
-  );
-  if (record !== null) {
-    await store.updateJob(event.job.id, {
-      status: 'completed',
-      completedAt: deps.now(),
-      minutes,
-    });
-  }
+  const minutes = minutesBetween(event.job.startedAt, event.job.completedAt, deps.now());
   return { kind: 'deleted', vmName, minutes };
 }

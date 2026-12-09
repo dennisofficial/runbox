@@ -1,9 +1,10 @@
 /**
- * Live smoke check against Agent37: create one VM, prove docker, download the pinned runner,
- * print timings, delete the VM in a finally block and confirm with a list call.
+ * Live smoke check against Agent37: create one VM with metadata, read the metadata back through
+ * the list call, prove docker, download the pinned runner, print timings, delete the VM in a
+ * finally block and confirm with a list call.
  *
  * Usage: AGENT37_API_KEY=... bun scripts/smoke-live.ts
- * Never prints the key. Names the VM ci-smoke-<timestamp>.
+ * Never prints the key. Names the VM runbox-smoke-<timestamp>.
  */
 import { createAgent37Client } from '../src/agent37/client';
 import { DEFAULT_SPEC } from '../src/core/label';
@@ -17,20 +18,36 @@ if (apiKey === undefined || apiKey === '') {
 
 const started = Date.now();
 const stamp = Date.now();
-const name = `ci-smoke-${stamp}`;
+const name = `runbox-smoke-${stamp}`;
+const metadata = {
+  runbox: '1',
+  job_id: String(stamp),
+  repo: 'smoke/smoke',
+  installation_id: '0',
+};
 const client = createAgent37Client({ apiKey });
 const elapsed = (): string => `${((Date.now() - started) / 1000).toFixed(2)}s`;
 
 let vmId: string | null = null;
+let metadataRoundTrips = false;
 try {
   const created = await client.createVm({
     name,
     spec: DEFAULT_SPEC,
     env: {},
-    idempotencyKey: `smoke-${stamp}`,
+    metadata,
+    idempotencyKey: name,
   });
   vmId = created.id;
   console.log(`create  ${name} id=${created.id} status=${created.status} at ${elapsed()}`);
+
+  const listed = (await client.listVms({ prefix: 'runbox-' })).find((vm) => vm.name === name);
+  if (listed === undefined) throw new Error(`list did not return ${name}`);
+  metadataRoundTrips = JSON.stringify(listed.metadata) === JSON.stringify(metadata);
+  console.log(
+    `list    metadata=${JSON.stringify(listed.metadata)} round_trips=${metadataRoundTrips} at ${elapsed()}`,
+  );
+  if (!metadataRoundTrips) throw new Error('metadata did not round-trip through the list call');
 
   const docker = await client.exec(
     created.id,
@@ -51,7 +68,7 @@ try {
 } finally {
   if (vmId !== null) {
     await client.deleteVm(vmId);
-    const remaining = (await client.listVms({ prefix: 'ci-smoke-' })).filter(
+    const remaining = (await client.listVms({ prefix: 'runbox-' })).filter(
       (vm) => vm.name === name,
     );
     console.log(
@@ -59,3 +76,4 @@ try {
     );
   }
 }
+console.log(`metadata_round_trips=${metadataRoundTrips}`);

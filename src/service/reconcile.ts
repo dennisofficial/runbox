@@ -1,23 +1,27 @@
-import type { Agent37Port } from '../agent37/client';
-import { decideReap, type JobState, type Vm } from '../core/decide';
+import type { Agent37Port, Agent37Vm } from '../agent37/client';
+import { decideReap, type JobLifecycle, type VmWithJob } from '../core/decide';
 import type { GithubJob } from '../github/app';
-import type { ControllerDeps, InstallationRecord, JobRecord } from './on-workflow-job';
+import { type ControllerSettings, type QueuedResult, RUNBOX_VM_PREFIX } from './on-workflow-job';
 
 /** Cron orchestration: delete VMs whose job ended or went stale, then adopt lost queued jobs. */
 
-export type ReconcileDeps = ControllerDeps & {
-  github: ControllerDeps['github'] & {
+export type ReconcileDeps = {
+  github: {
+    listInstallations(): Promise<number[]>;
     listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
+    getJobStatus(input: {
+      installationId: number;
+      owner: string;
+      repo: string;
+      jobId: number;
+    }): Promise<JobLifecycle>;
   };
-  store: ControllerDeps['store'] & {
-    listInstallations(): Promise<InstallationRecord[]>;
-    listJobsByVmNames(installationId: number, vmNames: string[]): Promise<JobRecord[]>;
-    countRunningVms(installationId: number): Promise<number>;
-  };
+  agent37: Agent37Port;
+  settings: ControllerSettings;
   startQueued(
-    installation: InstallationRecord,
+    installationId: number,
     job: { id: number; labels: string[]; repo: string; repoIsPublic: boolean },
-  ): Promise<unknown>;
+  ): Promise<QueuedResult>;
 };
 
 export type ReconcileSummary = {
@@ -30,49 +34,56 @@ export type ReconcileSummary = {
 export function createReconcile(deps: ReconcileDeps) {
   return async function reconcile(now: number): Promise<ReconcileSummary> {
     const summary: ReconcileSummary = { installations: 0, deleted: [], started: 0, errors: [] };
-    const installations = await deps.store.listInstallations();
+    const installations = await deps.github.listInstallations();
     summary.installations = installations.length;
 
-    for (const installation of installations) {
+    for (const installationId of installations) {
       try {
-        const agent37 = deps.agent37For(installation);
-        await reapInstallation(deps, installation, agent37, now, summary);
-        await adoptQueuedJobs(deps, installation, summary);
+        await reapVms(deps, installationId, now, summary);
+        await adoptQueuedJobs(deps, installationId, summary);
       } catch (error) {
-        summary.errors.push(`installation ${installation.id}: ${(error as Error).message}`);
+        summary.errors.push(`installation ${installationId}: ${(error as Error).message}`);
       }
     }
     return summary;
   };
 }
 
-async function reapInstallation(
+async function jobLifecycle(
   deps: ReconcileDeps,
-  installation: InstallationRecord,
-  agent37: Agent37Port,
+  vm: Agent37Vm,
+  installationId: number,
+): Promise<JobLifecycle> {
+  const jobId = vm.metadata?.job_id;
+  const repo = vm.metadata?.repo;
+  if (jobId === undefined || repo === undefined) return 'unknown';
+  const [owner, repoName] = repo.split('/');
+  if (owner === undefined || repoName === undefined) return 'unknown';
+  const id = Number(jobId);
+  if (!Number.isInteger(id)) return 'unknown';
+  return deps.github.getJobStatus({ installationId, owner, repo: repoName, jobId: id });
+}
+
+async function reapVms(
+  deps: ReconcileDeps,
+  installationId: number,
   now: number,
   summary: ReconcileSummary,
 ): Promise<void> {
-  const vms = await agent37.listVms({ prefix: 'ci-' });
+  const vms = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
   if (vms.length === 0) return;
-  const records = await deps.store.listJobsByVmNames(
-    installation.id,
-    vms.map((vm) => vm.name),
-  );
-  const jobs: JobState[] = records.map((record) => ({
-    vmName: record.vmName,
-    status: record.status,
-  }));
-  const asVm: Vm[] = vms.map((vm) => ({
-    id: vm.id,
-    name: vm.name,
-    createdAt: vm.createdAt,
-    runnerAttachedAt: null,
-  }));
 
-  for (const decision of decideReap({ vms: asVm, jobs, now })) {
+  const withJobs: VmWithJob[] = [];
+  for (const vm of vms) {
+    withJobs.push({
+      vm: { id: vm.id, name: vm.name, createdAt: vm.createdAt },
+      job: await jobLifecycle(deps, vm, installationId),
+    });
+  }
+
+  for (const decision of decideReap({ vms: withJobs, now })) {
     try {
-      await agent37.deleteVm(decision.vm.id);
+      await deps.agent37.deleteVm(decision.vm.id);
       summary.deleted.push({ vmName: decision.vm.name, reason: decision.reason });
     } catch (error) {
       summary.errors.push(`delete ${decision.vm.name}: ${(error as Error).message}`);
@@ -82,26 +93,19 @@ async function reapInstallation(
 
 async function adoptQueuedJobs(
   deps: ReconcileDeps,
-  installation: InstallationRecord,
+  installationId: number,
   summary: ReconcileSummary,
 ): Promise<void> {
-  const queued = await deps.github.listQueuedJobs({ installationId: installation.id });
-  if (queued.length === 0) return;
-  const existing = await deps.store.countRunningVms(installation.id);
-  let running = existing;
+  const queued = await deps.github.listQueuedJobs({ installationId });
   for (const job of queued) {
-    const record = await deps.store.getJob(job.id);
-    if (record !== null && record.status !== 'skipped') continue;
-    if (running >= installation.maxVms) break;
     try {
-      await deps.startQueued(installation, {
+      const result = await deps.startQueued(installationId, {
         id: job.id,
         labels: job.labels,
         repo: `${job.owner}/${job.repo}`,
         repoIsPublic: job.repoIsPublic,
       });
-      running += 1;
-      summary.started += 1;
+      if (result.kind === 'started') summary.started += 1;
     } catch (error) {
       summary.errors.push(`start ${job.id}: ${(error as Error).message}`);
     }
