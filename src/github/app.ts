@@ -1,0 +1,139 @@
+import { App } from '@octokit/app';
+import { Webhooks } from '@octokit/webhooks';
+import { z } from 'zod';
+
+/** GitHub side: webhook signature check, installation tokens, JIT runner config, queued jobs. */
+
+export type GithubJob = {
+  id: number;
+  labels: string[];
+  owner: string;
+  repo: string;
+  repoIsPublic: boolean;
+};
+
+export type GithubPort = {
+  verifyWebhook(input: {
+    headers: Record<string, string | undefined>;
+    rawBody: string;
+  }): Promise<{ name: string; payload: unknown } | null>;
+  generateJitConfig(input: {
+    installationId: number;
+    owner: string;
+    repo: string;
+    name: string;
+    labels: string[];
+  }): Promise<string>;
+  listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
+};
+
+export type WebhookVerifier = GithubPort['verifyWebhook'];
+
+export function createWebhookVerifier(secret: string): WebhookVerifier {
+  const webhooks = new Webhooks({ secret });
+  return async ({ headers, rawBody }) => {
+    const signature = headers['x-hub-signature-256'];
+    const name = headers['x-github-event'];
+    if (signature === undefined || name === undefined) return null;
+    if (!(await webhooks.verify(rawBody, signature))) return null;
+    return { name, payload: JSON.parse(rawBody) as unknown };
+  };
+}
+
+const jitResponseSchema = z.object({
+  encoded_jit_config: z.string().min(1),
+});
+
+const installationReposSchema = z.object({
+  repositories: z.array(
+    z.object({
+      name: z.string(),
+      private: z.boolean(),
+      owner: z.object({ login: z.string() }),
+    }),
+  ),
+});
+
+const queuedRunsSchema = z.object({
+  workflow_runs: z.array(z.object({ id: z.number() })),
+});
+
+const jobSchema = z.object({
+  id: z.number(),
+  status: z.string(),
+  labels: z.array(z.string()),
+});
+
+const jobsSchema = z.object({
+  jobs: z.array(jobSchema),
+});
+
+/** One queued run page is enough for the controller: a busy repo refills on the next minute. */
+const QUEUED_RUN_PAGE = 20;
+
+export function createGithubApp(input: {
+  appId: number;
+  privateKey: string;
+  webhookSecret: string;
+}): GithubPort {
+  const app = new App({ appId: input.appId, privateKey: input.privateKey });
+  const verifyWebhook = createWebhookVerifier(input.webhookSecret);
+
+  const octokitFor = async (installationId: number) => app.getInstallationOctokit(installationId);
+
+  return {
+    verifyWebhook,
+
+    async generateJitConfig({ installationId, owner, repo, name, labels }) {
+      const octokit = await octokitFor(installationId);
+      const response = await octokit.request(
+        'POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig',
+        {
+          owner,
+          repo,
+          name,
+          runner_group_id: 1,
+          labels,
+          work_folder: '_work',
+        },
+      );
+      return jitResponseSchema.parse(response.data).encoded_jit_config;
+    },
+
+    async listQueuedJobs({ installationId }) {
+      const octokit = await octokitFor(installationId);
+      const reposResponse = await octokit.request('GET /installation/repositories', {
+        per_page: 100,
+      });
+      const repos = installationReposSchema.parse(reposResponse.data).repositories;
+      const queued: GithubJob[] = [];
+      for (const repo of repos) {
+        const owner = repo.owner.login;
+        const runsResponse = await octokit.request('GET /repos/{owner}/{repo}/actions/runs', {
+          owner,
+          repo: repo.name,
+          status: 'queued',
+          per_page: QUEUED_RUN_PAGE,
+        });
+        const runs = queuedRunsSchema.parse(runsResponse.data).workflow_runs;
+        for (const run of runs) {
+          const jobsResponse = await octokit.request(
+            'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
+            { owner, repo: repo.name, run_id: run.id, per_page: 100 },
+          );
+          for (const job of jobsSchema.parse(jobsResponse.data).jobs) {
+            if (job.status !== 'queued') continue;
+            queued.push({
+              id: job.id,
+              labels: job.labels,
+              owner,
+              repo: repo.name,
+              repoIsPublic: !repo.private,
+            });
+          }
+        }
+      }
+      return queued;
+    },
+  };
+}
