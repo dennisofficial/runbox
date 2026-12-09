@@ -25,6 +25,7 @@ const fakeAgent37 = (vms: Agent37Vm[]): Agent37Port & { deleted: string[] } => {
 };
 
 const setup = (options: {
+  installations?: number[];
   vms?: Agent37Vm[];
   statuses?: Record<number, JobLifecycle>;
   queued?: Array<{
@@ -37,18 +38,25 @@ const setup = (options: {
 }) => {
   const agent37 = fakeAgent37(options.vms ?? []);
   const statuses = options.statuses ?? {};
-  const statusCalls: Array<{ owner: string; repo: string; jobId: number }> = [];
+  const statusCalls: Array<{
+    installationId?: number;
+    owner: string;
+    repo: string;
+    jobId: number;
+  }> = [];
   const started: number[] = [];
   const deps: ReconcileDeps = {
     github: {
       async listInstallations() {
-        return [7];
+        return options.installations ?? [7];
       },
       async listQueuedJobs() {
         return options.queued ?? [];
       },
-      async getJobStatus({ owner, repo, jobId }) {
-        statusCalls.push({ owner, repo, jobId });
+      async getJobStatus({ installationId, owner, repo, jobId }) {
+        statusCalls.push(
+          options.installations ? { installationId, owner, repo, jobId } : { owner, repo, jobId },
+        );
         return statuses[jobId] ?? 'queued';
       },
     },
@@ -79,6 +87,21 @@ describe('reconcile', () => {
     expect(statusCalls).toEqual([{ owner: 'acme', repo: 'widgets', jobId: 42 }]);
     expect(summary.deleted).toEqual([{ vmName: 'runbox-42', reason: 'job-completed' }]);
     expect(agent37.deleted).toEqual(['vm-1']);
+  });
+
+  test('checks each VM once, with the installation from its metadata', async () => {
+    const other = vm({
+      id: 'vm-2',
+      name: 'runbox-43',
+      metadata: { runbox: '1', job_id: '43', repo: 'globex/api', installation_id: '8' },
+    });
+    const { statusCalls, deps } = setup({ installations: [7, 8], vms: [vm(), other] });
+    await createReconcile(deps)(NOW);
+
+    expect(statusCalls).toEqual([
+      { installationId: 7, owner: 'acme', repo: 'widgets', jobId: 42 },
+      { installationId: 8, owner: 'globex', repo: 'api', jobId: 43 },
+    ]);
   });
 
   test('reaps a still-queued VM past the runner grace window', async () => {

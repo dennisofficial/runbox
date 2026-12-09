@@ -37,9 +37,14 @@ export function createReconcile(deps: ReconcileDeps) {
     const installations = await deps.github.listInstallations();
     summary.installations = installations.length;
 
+    try {
+      await reapVms(deps, now, summary);
+    } catch (error) {
+      summary.errors.push(`reap: ${(error as Error).message}`);
+    }
+
     for (const installationId of installations) {
       try {
-        await reapVms(deps, installationId, now, summary);
         await adoptQueuedJobs(deps, installationId, summary);
       } catch (error) {
         summary.errors.push(`installation ${installationId}: ${(error as Error).message}`);
@@ -49,27 +54,17 @@ export function createReconcile(deps: ReconcileDeps) {
   };
 }
 
-async function jobLifecycle(
-  deps: ReconcileDeps,
-  vm: Agent37Vm,
-  installationId: number,
-): Promise<JobLifecycle> {
-  const jobId = vm.metadata?.job_id;
-  const repo = vm.metadata?.repo;
-  if (jobId === undefined || repo === undefined) return 'unknown';
-  const [owner, repoName] = repo.split('/');
-  if (owner === undefined || repoName === undefined) return 'unknown';
-  const id = Number(jobId);
-  if (!Number.isInteger(id)) return 'unknown';
-  return deps.github.getJobStatus({ installationId, owner, repo: repoName, jobId: id });
+// A token of another installation gets a 404 ("missing"), which would reap a live VM.
+async function jobLifecycle(deps: ReconcileDeps, vm: Agent37Vm): Promise<JobLifecycle> {
+  const jobId = Number(vm.metadata?.job_id);
+  const installationId = Number(vm.metadata?.installation_id);
+  const [owner, repoName] = (vm.metadata?.repo ?? '').split('/');
+  if (!Number.isInteger(jobId) || !Number.isInteger(installationId)) return 'unknown';
+  if (!owner || !repoName) return 'unknown';
+  return deps.github.getJobStatus({ installationId, owner, repo: repoName, jobId });
 }
 
-async function reapVms(
-  deps: ReconcileDeps,
-  installationId: number,
-  now: number,
-  summary: ReconcileSummary,
-): Promise<void> {
+async function reapVms(deps: ReconcileDeps, now: number, summary: ReconcileSummary): Promise<void> {
   const vms = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
   if (vms.length === 0) return;
 
@@ -77,7 +72,7 @@ async function reapVms(
   for (const vm of vms) {
     withJobs.push({
       vm: { id: vm.id, name: vm.name, createdAt: vm.createdAt },
-      job: await jobLifecycle(deps, vm, installationId),
+      job: await jobLifecycle(deps, vm),
     });
   }
 
