@@ -1,6 +1,7 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
 import { parseRunsOn, type RunnerSpec, runboxLabel } from '../core/label';
+import { isBeyondMaxVms } from '../core/limit';
 import { ownedVms } from '../core/scope';
 import { chooseVmType, type VmType } from '../core/vm-type';
 
@@ -217,9 +218,19 @@ export async function handleQueued(
     }
   }
 
-  // The VMs created by concurrent queued webhooks cannot be seen without a fresh list, and that
-  // extra round trip sits on the path to starting the runner. The pre-create count above is the
-  // limit; a burst that slips past it is bounded because each queued job creates at most one VM.
+  // Concurrent queued webhooks each passed the pre-create count and created a VM, so the limit
+  // can be overrun. Re-list and rank this VM: if it is past the limit, delete it before the JIT
+  // runner starts and leave the job queued for reconcile to adopt when capacity frees. This must
+  // finish before the runner starts: a runner that already took a job cannot be deleted safely.
+  const ranked = ownedVms(
+    await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
+    deps.settings.appId,
+  ).filter((candidate) => candidate.status !== 'stopped');
+  if (isBeyondMaxVms({ vms: ranked, maxVms: deps.settings.maxVms, selfName: vmName })) {
+    await deps.agent37.deleteVm(vm.id);
+    return defer(event.job.id, 'max-vms');
+  }
+
   const script = await deps.agent37.exec(vm.id, bootstrapCommand(deps.bootstrapScript), {
     timeoutMs: BOOTSTRAP_TIMEOUT_MS,
   });

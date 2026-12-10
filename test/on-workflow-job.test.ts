@@ -233,6 +233,35 @@ describe('handleQueued', () => {
     expect(agent37.created).toHaveLength(1);
   });
 
+  test('a create that races past the pre-check deletes itself when over the limit', async () => {
+    const agent37 = fakeAgent37();
+    const realList = agent37.listVms.bind(agent37);
+    let calls = 0;
+    agent37.listVms = async (input) => {
+      calls += 1;
+      // Job 43's pre-create count is stale: it hides the VM job 42 just created, so both jobs
+      // believe the deployment is under the limit and both create.
+      if (calls === 3) return [];
+      return realList(input);
+    };
+    const { deps } = setup({ agent37, settings: { maxVms: 1 } });
+
+    const first = await handleQueued(deps, queuedEvent);
+    expect(first).toEqual({
+      kind: 'started',
+      vmName: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+
+    const second = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
+    expect(second).toEqual({ kind: 'deferred', reason: 'max-vms' });
+    expect(agent37.created).toHaveLength(2);
+    expect((await realList({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual(['runbox-42']);
+  });
+
   test('defers on Agent37 quota without healing the template', async () => {
     const agent37 = fakeAgent37();
     agent37.createVm = async () => {
@@ -335,7 +364,7 @@ describe('handleQueued', () => {
     expect(agent37.created).toHaveLength(0);
   });
 
-  test('reads the VM list once and generates the JIT config before creating the VM', async () => {
+  test('lists VMs before create and once more for the limit, and generates the JIT config before creating the VM', async () => {
     const { agent37, deps } = setup();
     const order: string[] = [];
     const realJit = deps.github.generateJitConfig.bind(deps.github);
@@ -357,7 +386,7 @@ describe('handleQueued', () => {
 
     await handleQueued(deps, queuedEvent);
 
-    expect(listCalls).toBe(1);
+    expect(listCalls).toBe(2);
     expect(order).toEqual(['jit', 'create']);
   });
 
@@ -368,16 +397,19 @@ describe('handleQueued', () => {
       forkCalls += 1;
       return false;
     };
-    let listCalls = 0;
+    const seen: { forkDuringFirstList: boolean | null } = { forkDuringFirstList: null };
     const realList = agent37.listVms.bind(agent37);
     agent37.listVms = async (input) => {
-      listCalls += 1;
+      if (seen.forkDuringFirstList === null) {
+        await Promise.resolve();
+        seen.forkDuringFirstList = forkCalls > 0;
+      }
       return realList(input);
     };
 
     await handleQueued(deps, queuedEvent);
 
-    expect(listCalls).toBe(1);
+    expect(seen.forkDuringFirstList).toBe(true);
     expect(forkCalls).toBe(1);
   });
 });
