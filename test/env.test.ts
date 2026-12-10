@@ -21,3 +21,25 @@ describe('loadEnv RUNBOX_POOL', () => {
     expect(loadEnv({ ...base, RUNBOX_POOL: '2xrunbox' }).RUNBOX_POOL).toBe('2xrunbox');
   });
 });
+
+describe('loadEnv RUNBOX_PERF_SHARE', () => {
+  test('treats a missing share as 0, so every VM stays a vm', () => {
+    expect(loadEnv(base).RUNBOX_PERF_SHARE).toBe(0);
+  });
+
+  test('accepts a probability inside 0..1', () => {
+    expect(loadEnv({ ...base, RUNBOX_PERF_SHARE: '0.5' }).RUNBOX_PERF_SHARE).toBe(0.5);
+    expect(loadEnv({ ...base, RUNBOX_PERF_SHARE: '1' }).RUNBOX_PERF_SHARE).toBe(1);
+  });
+
+  test('rejects a value above 1', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_PERF_SHARE: '1.5' })).toThrow(
+      'invalid runbox environment: RUNBOX_PERF_SHARE',
+    );
+  });
+
+  test('rejects a value below 0 and a non-number', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_PERF_SHARE: '-0.1' })).toThrow('RUNBOX_PERF_SHARE');
+    expect(() => loadEnv({ ...base, RUNBOX_PERF_SHARE: 'half' })).toThrow('RUNBOX_PERF_SHARE');
+  });
+});

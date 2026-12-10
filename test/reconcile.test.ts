@@ -99,6 +99,7 @@ const setup = (options: {
       appId: 123,
       pool: [],
       image: 'img',
+      perfShare: 0,
       ...options.settings,
     },
     async startQueued(_installationId, job) {
@@ -362,7 +363,22 @@ describe('reconcile pool', () => {
       image: 'img',
       state: 'booting',
       app_id: '123',
+      vm_type: 'vm',
     });
+  });
+
+  test('refills a full performance share with performance VMs and records the type', async () => {
+    const { agent37, deps } = setup({
+      settings: {
+        pool: [{ count: 1, label: 'runbox', spec: { cpu: 4, mem: 8, disk: 30 } }],
+        image: 'img',
+        perfShare: 1,
+      },
+    });
+    await createReconcile(deps)(NOW);
+
+    expect(agent37.created).toHaveLength(1);
+    expect(agent37.created[0]?.metadata?.vm_type).toBe('performance');
   });
 
   test('stops a booting pool VM once docker is ready', async () => {

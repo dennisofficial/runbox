@@ -38,7 +38,8 @@ describe('bootstrap script', () => {
 
   test('the completed hook prints one JSON usage line after the prefix', () => {
     for (const field of [
-      '"v":1',
+      '"v":2',
+      '"vm_type":"',
       '"cpus":',
       '"mem_total_mb":',
       '"disk_total_gb":',

@@ -10,6 +10,7 @@ import {
   pickClaimable,
 } from '../core/pool';
 import { ownedVms } from '../core/scope';
+import { chooseVmType, type VmType } from '../core/vm-type';
 import { isPoolVm, toPoolVm } from './pool';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
@@ -29,6 +30,8 @@ export type ControllerSettings = {
   pool: PoolEntry[];
   /** The pinned image a claimable pool VM must have been built from. */
   image: string;
+  /** Probability that a new VM is a `performance` instance, from `RUNBOX_PERF_SHARE`. */
+  perfShare: number;
 };
 
 export type ControllerDeps = {
@@ -278,6 +281,10 @@ export async function handleQueued(
   }
 
   const label = runboxLabel(event.job.labels) ?? 'runbox';
+  const vmType: VmType = chooseVmType({
+    share: deps.settings.perfShare,
+    random: Math.random,
+  });
   const jit = await deps.github.generateJitConfig({
     installationId: event.installationId,
     owner,
@@ -290,14 +297,16 @@ export async function handleQueued(
     deps.agent37.createVm({
       name: vmName,
       spec,
-      env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
-      metadata: metadataFor(
-        event.job.id,
-        event.repo,
-        event.installationId,
-        label,
-        deps.settings.appId,
-      ),
+      type: vmType,
+      env: {
+        RUNBOX_JIT: jit,
+        RUNBOX_JOB_ID: String(event.job.id),
+        RUNBOX_VM_TYPE: vmType,
+      },
+      metadata: {
+        ...metadataFor(event.job.id, event.repo, event.installationId, label, deps.settings.appId),
+        vm_type: vmType,
+      },
       idempotencyKey: vmName,
     });
 

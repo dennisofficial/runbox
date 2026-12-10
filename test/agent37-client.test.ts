@@ -5,6 +5,7 @@ import { DEFAULT_SPEC } from '../src/core/label';
 const createInput = {
   name: 'runbox-42',
   spec: DEFAULT_SPEC,
+  type: 'vm' as const,
   env: {},
   metadata: { runbox: '1' },
   idempotencyKey: 'runbox-42',
@@ -78,6 +79,18 @@ describe('createVm error codes', () => {
     const vm = await ok.createVm(createInput);
     expect(vm.id).toBe('vm-1');
     expect(vm.name).toBe('runbox-42');
+  });
+
+  test('sends the requested instance type in the create body', async () => {
+    let body: { type?: string } = {};
+    const ok = client(async (_url, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ id: 'vm-1', name: 'runbox-42', status: 'running' }), {
+        status: 200,
+      });
+    });
+    await ok.createVm({ ...createInput, type: 'performance' });
+    expect(body.type).toBe('performance');
   });
 });
 

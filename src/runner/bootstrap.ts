@@ -145,6 +145,8 @@ set +e
   mem_total_mb=$(( mem_kb / 1024 ))
   disk_total="$(cat "$dir/disk_total_gb" 2>/dev/null)"
   [ -n "$disk_total" ] || disk_total=0
+  vm_type="\${RUNBOX_VM_TYPE:-vm}"
+  [ "$vm_type" = "performance" ] || vm_type=vm
   samples="$dir/samples"
   [ -f "$samples" ] || : > "$samples"
   stats="$(awk '
@@ -163,7 +165,7 @@ set +e
   set -- $stats
   count="\${1:-0}"; cavg="\${2:-0}"; cp95="\${3:-0}"; cmax="\${4:-0}"
   mmax="\${5:-0}"; mp95="\${6:-0}"; dmax="\${7:-0}"
-  echo 'RUNBOX_USAGE {"v":1,"cpus":'"$cpus"',"mem_total_mb":'"$mem_total_mb"',"disk_total_gb":'"$disk_total"',"seconds":'"$seconds"',"samples":'"$count"',"cpu_avg_pct":'"$cavg"',"cpu_p95_pct":'"$cp95"',"cpu_max_pct":'"$cmax"',"mem_peak_mb":'"$mmax"',"mem_p95_mb":'"$mp95"',"disk_peak_gb":'"$dmax"'}'
+  echo 'RUNBOX_USAGE {"v":2,"cpus":'"$cpus"',"mem_total_mb":'"$mem_total_mb"',"disk_total_gb":'"$disk_total"',"seconds":'"$seconds"',"samples":'"$count"',"cpu_avg_pct":'"$cavg"',"cpu_p95_pct":'"$cp95"',"cpu_max_pct":'"$cmax"',"mem_peak_mb":'"$mmax"',"mem_p95_mb":'"$mp95"',"disk_peak_gb":'"$dmax"',"vm_type":"'"$vm_type"'"}'
 } 2>/dev/null
 exit 0
 RUNBOX_COMPLETED

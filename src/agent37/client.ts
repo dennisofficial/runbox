@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { RunnerSpec } from '../core/label';
+import type { VmType } from '../core/vm-type';
 
 /** Typed Agent37 control-plane client. One client per deployment (one API key from env). */
 
@@ -21,6 +22,8 @@ export type Agent37Port = {
   createVm(input: {
     name: string;
     spec: RunnerSpec;
+    /** `vm` bills 2.5x the default compute rate; `performance` bills 4x on dedicated cores. */
+    type: VmType;
     env: Record<string, string>;
     metadata: Record<string, string>;
     idempotencyKey: string;
@@ -183,7 +186,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
   };
 
   return {
-    async createVm({ name, spec, env, metadata, idempotencyKey }) {
+    async createVm({ name, spec, type, env, metadata, idempotencyKey }) {
       // Create retries only on 429. A 503 `no_capacity` must not enter a backoff loop here: the
       // job stays queued and the minute reconcile retries it when capacity frees.
       const response = await request(
@@ -191,7 +194,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
         '/instances',
         {
           template: options.template,
-          type: 'vm',
+          type,
           region: 'us',
           resources: toResources(spec),
           name,

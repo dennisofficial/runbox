@@ -1,5 +1,6 @@
 import type { Agent37Vm } from '../agent37/client';
 import type { PoolVm } from '../core/pool';
+import { isVmType } from '../core/vm-type';
 
 /** Maps an Agent37 instance to the shape the pure pool decisions read. */
 
@@ -16,6 +17,8 @@ export function toPoolVm(vm: Agent37Vm): PoolVm {
     image: vm.metadata?.image ?? '',
     claimed: vm.metadata?.state === 'claimed',
     jobId: jobId === undefined || jobId === '' ? null : Number(jobId),
+    // A pool VM created before the A/B split has no type: it ran as `vm`.
+    vmType: isVmType(vm.metadata?.vm_type) ? vm.metadata.vm_type : 'vm',
   };
 }
 
