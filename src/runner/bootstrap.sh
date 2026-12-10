@@ -51,15 +51,15 @@ setup_usage_hooks() {
 
   cat > "$HOOK_DIR/usage-sampler.sh" <<'RUNBOX_SAMPLER'
 #!/usr/bin/env bash
-# Background sampler for one job. Appends "cpu_busy_pct mem_used_mb disk_used_gb" every interval
-# until the stop file appears. Pure shell and awk, no extra packages.
+# Background sampler for one job. Appends "cpu_busy_pct mem_used_mb disk_used_gb steal_pct"
+# every interval until the stop file appears. Pure shell and awk, no extra packages.
 set -u
 dir="${RUNBOX_USAGE_DIR:-/tmp/runbox-usage}"
 data="${HOME:-/root}/docker"
 interval="${RUNBOX_USAGE_INTERVAL:-5}"
 
 cpu_counters() {
-  awk '/^cpu /{ idle=$5; total=0; for (i=2;i<=NF;i++) total+=$i; print idle, total; exit }' /proc/stat 2>/dev/null
+  awk '/^cpu /{ idle=$5; steal=$9+0; total=0; for (i=2;i<=NF;i++) total+=$i; print idle, total, steal; exit }' /proc/stat 2>/dev/null
 }
 mem_total_kb() {
   awk '/^MemTotal:/{ print $2; exit }' /proc/meminfo 2>/dev/null
@@ -72,28 +72,33 @@ disk_used_gb() {
 }
 
 total_kb="$(mem_total_kb)"
-read -r prev_idle prev_total < <(cpu_counters)
+read -r prev_idle prev_total prev_steal < <(cpu_counters)
 [ -n "${prev_total:-}" ] || prev_total=0
 [ -n "${prev_idle:-}" ] || prev_idle=0
+[ -n "${prev_steal:-}" ] || prev_steal=0
 
 while :; do
   sleep "$interval" || break
   [ -f "$dir/stop" ] && break
-  read -r cur_idle cur_total < <(cpu_counters)
+  read -r cur_idle cur_total cur_steal < <(cpu_counters)
   [ -n "${cur_total:-}" ] || continue
   dt=$((cur_total - prev_total))
   di=$((cur_idle - prev_idle))
+  ds=$(( ${cur_steal:-0} - ${prev_steal:-0} ))
+  [ "$ds" -lt 0 ] && ds=0
   cpu=0
-  [ "$dt" -gt 0 ] && cpu=$(( 100 * (dt - di) / dt ))
+  steal=0
+  [ "$dt" -gt 0 ] && cpu=$(( 100 * (dt - di) / dt )) && steal=$(( 100 * ds / dt ))
   avail="$(mem_avail_kb)"
   mem=0
   [ -n "$avail" ] && [ -n "$total_kb" ] && mem=$(( (total_kb - avail) / 1024 ))
   root_gb="$(disk_used_gb /)"
   data_gb="$(disk_used_gb "$data")"
   disk=$(( ${root_gb:-0} > ${data_gb:-0} ? ${root_gb:-0} : ${data_gb:-0} ))
-  echo "$cpu $mem $disk" >> "$dir/samples"
+  echo "$cpu $mem $disk $steal" >> "$dir/samples"
   prev_idle="$cur_idle"
   prev_total="$cur_total"
+  prev_steal="${cur_steal:-0}"
 done
 RUNBOX_SAMPLER
 
@@ -152,16 +157,18 @@ set +e
       v = int(0.95 * n); if (v < 1) v = 1; if (v > n) v = n
       return int(a[v])
     }
-    { n++; cpu[n] = $1 + 0; mem[n] = $2 + 0; dsk[n] = $3 + 0; sum += $1 + 0;
+    { n++; cpu[n] = $1 + 0; mem[n] = $2 + 0; dsk[n] = $3 + 0; st[n] = $4 + 0; sum += $1 + 0; sum_st += $4 + 0;
       if ($1 + 0 > cmax) cmax = $1 + 0
       if ($2 + 0 > mmax) mmax = $2 + 0
-      if ($3 + 0 > dmax) dmax = $3 + 0 }
-    END { cavg = (n > 0) ? int(sum / n) : 0; print n, cavg, p95(cpu, n), int(cmax), int(mmax), p95(mem, n), int(dmax) }
+      if ($3 + 0 > dmax) dmax = $3 + 0
+      if ($4 + 0 > stmax) stmax = $4 + 0 }
+    END { cavg = (n > 0) ? int(sum / n) : 0; stavg = (n > 0) ? int(sum_st / n) : 0; print n, cavg, p95(cpu, n), int(cmax), int(mmax), p95(mem, n), int(dmax), stavg, p95(st, n), int(stmax) }
   ' "$samples" 2>/dev/null)"
   set -- $stats
   count="${1:-0}"; cavg="${2:-0}"; cp95="${3:-0}"; cmax="${4:-0}"
   mmax="${5:-0}"; mp95="${6:-0}"; dmax="${7:-0}"
-  echo 'RUNBOX_USAGE {"v":2,"cpus":'"$cpus"',"mem_total_mb":'"$mem_total_mb"',"disk_total_gb":'"$disk_total"',"seconds":'"$seconds"',"samples":'"$count"',"cpu_avg_pct":'"$cavg"',"cpu_p95_pct":'"$cp95"',"cpu_max_pct":'"$cmax"',"mem_peak_mb":'"$mmax"',"mem_p95_mb":'"$mp95"',"disk_peak_gb":'"$dmax"',"vm_type":"'"$vm_type"'"}'
+  stavg="${8:-0}"; stp95="${9:-0}"; stmax="${10:-0}"
+  echo 'RUNBOX_USAGE {"v":3,"cpus":'"$cpus"',"mem_total_mb":'"$mem_total_mb"',"disk_total_gb":'"$disk_total"',"seconds":'"$seconds"',"samples":'"$count"',"cpu_avg_pct":'"$cavg"',"cpu_p95_pct":'"$cp95"',"cpu_max_pct":'"$cmax"',"mem_peak_mb":'"$mmax"',"mem_p95_mb":'"$mp95"',"disk_peak_gb":'"$dmax"',"steal_avg_pct":'"$stavg"',"steal_p95_pct":'"$stp95"',"steal_max_pct":'"$stmax"',"vm_type":"'"$vm_type"'"}'
 } 2>/dev/null
 exit 0
 RUNBOX_COMPLETED

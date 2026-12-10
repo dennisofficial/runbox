@@ -38,7 +38,7 @@ describe('bootstrap script', () => {
 
   test('the completed hook prints one JSON usage line after the prefix', () => {
     for (const field of [
-      '"v":2',
+      '"v":3',
       '"vm_type":"',
       '"cpus":',
       '"mem_total_mb":',
@@ -51,6 +51,9 @@ describe('bootstrap script', () => {
       '"mem_peak_mb":',
       '"mem_p95_mb":',
       '"disk_peak_gb":',
+      '"steal_avg_pct":',
+      '"steal_p95_pct":',
+      '"steal_max_pct":',
     ]) {
       expect(BOOTSTRAP_SCRIPT).toContain(field);
     }
