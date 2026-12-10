@@ -111,7 +111,7 @@ set +e
   date +%s > "$dir/start_epoch"
   nproc > "$dir/nproc" 2>/dev/null
   awk '/^MemTotal:/{ print $2; exit }' /proc/meminfo > "$dir/mem_total_kb" 2>/dev/null
-  df -Pk / 2>/dev/null | awk 'NR==2{ printf "%d", $2/1048576 }' > "$dir/disk_total_gb"
+  df -Pk "${HOME:-/root}" 2>/dev/null | awk 'NR==2{ printf "%d", $2/1048576 }' > "$dir/disk_total_gb"
   data="${HOME:-/root}/docker"
   if [ -d "$data" ]; then
     df -Pk "$data" 2>/dev/null | awk 'NR==2{ printf "%d", $2/1048576 }' > "$dir/data_total_gb"
@@ -186,9 +186,11 @@ fi
 DISK="${HOME:-/root}"
 mkdir -p "$DISK/_work" "$DISK/hostedtoolcache" "$DISK/tmp"
 chmod 1777 "$DISK/tmp"
-if [ ! -L "$RUNNER_HOME/_work" ]; then
-  rm -rf "$RUNNER_HOME/_work"
-  ln -s "$DISK/_work" "$RUNNER_HOME/_work"
+# A bind mount, not a symlink: git resolves a symlink to the real path, so the checkout action's
+# includeIf rule for $RUNNER_HOME/_work stops matching and the clone loses its credentials.
+mkdir -p "$RUNNER_HOME/_work"
+if ! mountpoint -q "$RUNNER_HOME/_work"; then
+  mount --bind "$DISK/_work" "$RUNNER_HOME/_work"
 fi
 export RUNNER_TOOL_CACHE="$DISK/hostedtoolcache"
 export AGENT_TOOLSDIRECTORY="$DISK/hostedtoolcache"

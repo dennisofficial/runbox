@@ -20,7 +20,8 @@ describe('bootstrap script', () => {
   });
 
   test('puts the job work folder, temp and tool cache on the VM disk, not the small overlay', () => {
-    expect(BOOTSTRAP_SCRIPT).toContain('ln -s "$DISK/_work" "$RUNNER_HOME/_work"');
+    expect(BOOTSTRAP_SCRIPT).toContain('mount --bind "$DISK/_work" "$RUNNER_HOME/_work"');
+    expect(BOOTSTRAP_SCRIPT).not.toContain('ln -s "$DISK/_work"');
     expect(BOOTSTRAP_SCRIPT).toContain('export TMPDIR="$DISK/tmp"');
     expect(BOOTSTRAP_SCRIPT).toContain('export RUNNER_TOOL_CACHE="$DISK/hostedtoolcache"');
   });
