@@ -185,6 +185,19 @@ if [ -z "\${RUNBOX_JIT:-}" ]; then
   exit 64
 fi
 
+# Agent37 mounts the VM disk at $HOME (/root); / is a small overlay. The job checkout, temp files
+# and tool downloads must live on the disk, or a large install fills / and fails with ENOSPC.
+DISK="\${HOME:-/root}"
+mkdir -p "$DISK/_work" "$DISK/hostedtoolcache" "$DISK/tmp"
+chmod 1777 "$DISK/tmp"
+if [ ! -L "$RUNNER_HOME/_work" ]; then
+  rm -rf "$RUNNER_HOME/_work"
+  ln -s "$DISK/_work" "$RUNNER_HOME/_work"
+fi
+export RUNNER_TOOL_CACHE="$DISK/hostedtoolcache"
+export AGENT_TOOLSDIRECTORY="$DISK/hostedtoolcache"
+export TMPDIR="$DISK/tmp"
+
 cd "$RUNNER_HOME"
 umask 077
 printf '%s' "$RUNBOX_JIT" > "$RUNNER_HOME/.jitconfig"
