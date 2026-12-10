@@ -41,6 +41,7 @@ const setup = (options: {
   vms?: Agent37Vm[];
   runners?: Record<string, Runner[] | 'error'>;
   queued?: GithubJob[];
+  deleteRunnerFails?: boolean;
 }) => {
   const agent37 = fakeAgent37(options.vms ?? []);
   const deletedRunners: Array<{ repo: string; runnerId: number }> = [];
@@ -62,6 +63,7 @@ const setup = (options: {
         return entry ?? [];
       },
       async deleteRunner({ owner, repo, runnerId }) {
+        if (options.deleteRunnerFails) throw new Error('runner is busy');
         deletedRunners.push({ repo: `${owner}/${repo}`, runnerId });
       },
     },
@@ -112,6 +114,19 @@ describe('reconcile reap', () => {
     expect(summary.deleted).toEqual([{ vmName: 'runbox-42', reason: 'idle' }]);
     expect(deletedRunners).toEqual([{ repo: 'acme/widgets', runnerId: 11 }]);
     expect(agent37.deleted).toEqual(['vm-1']);
+  });
+
+  test('keeps the VM when its idle runner cannot be deleted (a job just took it)', async () => {
+    const { agent37, deps } = setup({
+      vms: [vm({ createdAt: NOW - 16 * MINUTE })],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-42', busy: false }] },
+      deleteRunnerFails: true,
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(agent37.deleted).toEqual([]);
+    expect(summary.deleted).toEqual([]);
+    expect(summary.errors).toHaveLength(1);
   });
 
   test('never reaps a VM whose runner is busy', async () => {

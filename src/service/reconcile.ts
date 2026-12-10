@@ -141,7 +141,9 @@ async function reapVms(
       try {
         await deleteRunnerFor(deps, source, decision.runnerId);
       } catch (error) {
+        // GitHub refuses to delete a runner that just took a job: that VM is busy now.
         summary.errors.push(`delete runner ${decision.vm.name}: ${(error as Error).message}`);
+        continue;
       }
     }
     try {
