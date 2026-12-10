@@ -1,20 +1,37 @@
 import type { Agent37Port, Agent37Vm } from '../agent37/client';
-import { decideReap, type JobLifecycle, type VmWithJob } from '../core/decide';
+import {
+  decideAdopt,
+  decideReap,
+  NO_RUNNER_GRACE_MS,
+  type QueuedMatch,
+  type RunnerInfo,
+  runnerStateFor,
+  type VmRunner,
+  type VmSupply,
+} from '../core/decide';
+import { parseRunsOn, runboxLabel } from '../core/label';
 import type { GithubJob } from '../github/app';
 import { type ControllerSettings, type QueuedResult, RUNBOX_VM_PREFIX } from './on-workflow-job';
 
-/** Cron orchestration: delete VMs whose job ended or went stale, then adopt lost queued jobs. */
+/** Cron orchestration: reap VMs by their runner state, then adopt lost queued jobs. */
+
+type RunnersByRepo = Map<string, Map<string, RunnerInfo> | null>;
 
 export type ReconcileDeps = {
   github: {
     listInstallations(): Promise<number[]>;
     listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
-    getJobStatus(input: {
+    listRunners(input: {
       installationId: number;
       owner: string;
       repo: string;
-      jobId: number;
-    }): Promise<JobLifecycle>;
+    }): Promise<Array<{ id: number; name: string; busy: boolean }>>;
+    deleteRunner(input: {
+      installationId: number;
+      owner: string;
+      repo: string;
+      runnerId: number;
+    }): Promise<void>;
   };
   agent37: Agent37Port;
   settings: ControllerSettings;
@@ -37,15 +54,16 @@ export function createReconcile(deps: ReconcileDeps) {
     const installations = await deps.github.listInstallations();
     summary.installations = installations.length;
 
-    try {
-      await reapVms(deps, now, summary);
-    } catch (error) {
-      summary.errors.push(`reap: ${(error as Error).message}`);
-    }
+    const vms = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
+    const runnersByRepo = await listRunnersByRepo(deps, vms, summary);
+    const reaped = await reapVms(deps, vms, runnersByRepo, now, summary);
+    const liveVms = vms.filter((vm) => !reaped.has(vm.id));
+    const supply = buildSupply(liveVms, runnersByRepo, now);
+    const liveVmNames = liveVms.map((vm) => vm.name);
 
     for (const installationId of installations) {
       try {
-        await adoptQueuedJobs(deps, installationId, summary);
+        await adoptQueuedJobs(deps, installationId, supply, liveVmNames, summary);
       } catch (error) {
         summary.errors.push(`installation ${installationId}: ${(error as Error).message}`);
       }
@@ -54,45 +72,129 @@ export function createReconcile(deps: ReconcileDeps) {
   };
 }
 
-// A token of another installation gets a 404 ("missing"), which would reap a live VM.
-async function jobLifecycle(deps: ReconcileDeps, vm: Agent37Vm): Promise<JobLifecycle> {
-  const jobId = Number(vm.metadata?.job_id);
-  const installationId = Number(vm.metadata?.installation_id);
-  const [owner, repoName] = (vm.metadata?.repo ?? '').split('/');
-  if (!Number.isInteger(jobId) || !Number.isInteger(installationId)) return 'unknown';
-  if (!owner || !repoName) return 'unknown';
-  return deps.github.getJobStatus({ installationId, owner, repo: repoName, jobId });
+const runnersFor = (vm: Agent37Vm, byRepo: RunnersByRepo): Map<string, RunnerInfo> | null => {
+  const repo = vm.metadata?.repo;
+  if (repo === undefined) return null;
+  return byRepo.get(repo) ?? null;
+};
+
+/** Fetches each repo's runner list once. A failed fetch is `null`, so its VMs are left alone. */
+async function listRunnersByRepo(
+  deps: ReconcileDeps,
+  vms: Agent37Vm[],
+  summary: ReconcileSummary,
+): Promise<RunnersByRepo> {
+  const byRepo: RunnersByRepo = new Map();
+  for (const vm of vms) {
+    const repo = vm.metadata?.repo;
+    if (repo === undefined || byRepo.has(repo)) continue;
+    const installationId = Number(vm.metadata?.installation_id);
+    const [owner, repoName] = repo.split('/');
+    if (!owner || !repoName || !Number.isInteger(installationId)) {
+      byRepo.set(repo, null);
+      continue;
+    }
+    try {
+      const runners = await deps.github.listRunners({ installationId, owner, repo: repoName });
+      byRepo.set(
+        repo,
+        new Map(runners.map((runner) => [runner.name, { id: runner.id, busy: runner.busy }])),
+      );
+    } catch (error) {
+      summary.errors.push(`runners ${repo}: ${(error as Error).message}`);
+      byRepo.set(repo, null);
+    }
+  }
+  return byRepo;
 }
 
-async function reapVms(deps: ReconcileDeps, now: number, summary: ReconcileSummary): Promise<void> {
-  const vms = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
-  if (vms.length === 0) return;
+async function deleteRunnerFor(
+  deps: ReconcileDeps,
+  vm: Agent37Vm,
+  runnerId: number,
+): Promise<void> {
+  const [owner, repoName] = (vm.metadata?.repo ?? '').split('/');
+  const installationId = Number(vm.metadata?.installation_id);
+  if (!owner || !repoName || !Number.isInteger(installationId)) return;
+  await deps.github.deleteRunner({ installationId, owner, repo: repoName, runnerId });
+}
 
-  const withJobs: VmWithJob[] = [];
-  for (const vm of vms) {
-    withJobs.push({
-      vm: { id: vm.id, name: vm.name, createdAt: vm.createdAt },
-      job: await jobLifecycle(deps, vm),
-    });
-  }
+async function reapVms(
+  deps: ReconcileDeps,
+  vms: Agent37Vm[],
+  runnersByRepo: RunnersByRepo,
+  now: number,
+  summary: ReconcileSummary,
+): Promise<Set<string>> {
+  const reaped = new Set<string>();
+  if (vms.length === 0) return reaped;
+  const byId = new Map(vms.map((vm) => [vm.id, vm]));
 
-  for (const decision of decideReap({ vms: withJobs, now })) {
+  const entries: VmRunner[] = vms.map((vm) => ({
+    vm: { id: vm.id, name: vm.name, createdAt: vm.createdAt },
+    runner: runnerStateFor({ vmName: vm.name, runners: runnersFor(vm, runnersByRepo) }),
+  }));
+
+  for (const decision of decideReap({ vms: entries, now })) {
+    const source = byId.get(decision.vm.id);
+    if (decision.runnerId !== null && source !== undefined) {
+      try {
+        await deleteRunnerFor(deps, source, decision.runnerId);
+      } catch (error) {
+        // GitHub refuses to delete a runner that just took a job: that VM is busy now.
+        summary.errors.push(`delete runner ${decision.vm.name}: ${(error as Error).message}`);
+        continue;
+      }
+    }
     try {
       await deps.agent37.deleteVm(decision.vm.id);
+      reaped.add(decision.vm.id);
       summary.deleted.push({ vmName: decision.vm.name, reason: decision.reason });
     } catch (error) {
       summary.errors.push(`delete ${decision.vm.name}: ${(error as Error).message}`);
     }
   }
+  return reaped;
+}
+
+function buildSupply(vms: Agent37Vm[], runnersByRepo: RunnersByRepo, now: number): VmSupply[] {
+  const supply: VmSupply[] = [];
+  for (const vm of vms) {
+    const repo = vm.metadata?.repo;
+    const label = vm.metadata?.label;
+    if (repo === undefined || label === undefined) continue;
+    const state = runnerStateFor({ vmName: vm.name, runners: runnersFor(vm, runnersByRepo) });
+    const age = now - vm.createdAt;
+    const available =
+      state.kind === 'idle' || (state.kind === 'absent' && age <= NO_RUNNER_GRACE_MS);
+    supply.push({ repo, label, name: vm.name, available });
+  }
+  return supply;
 }
 
 async function adoptQueuedJobs(
   deps: ReconcileDeps,
   installationId: number,
+  supply: VmSupply[],
+  liveVmNames: string[],
   summary: ReconcileSummary,
 ): Promise<void> {
   const queued = await deps.github.listQueuedJobs({ installationId });
-  for (const job of queued) {
+  // Oldest first: a deferred job keeps its place as capacity frees over the next minutes.
+  const ordered = [...queued].sort((a, b) => a.createdAt - b.createdAt);
+  const matches: QueuedMatch[] = [];
+  const byId = new Map<number, GithubJob>();
+  for (const job of ordered) {
+    if (parseRunsOn(job.labels) === null) continue;
+    const label = runboxLabel(job.labels);
+    if (label === null) continue;
+    matches.push({ id: job.id, repo: `${job.owner}/${job.repo}`, label });
+    byId.set(job.id, job);
+  }
+
+  for (const id of decideAdopt({ queued: matches, supply, liveVmNames })) {
+    const job = byId.get(id);
+    if (job === undefined) continue;
     try {
       const result = await deps.startQueued(installationId, {
         id: job.id,

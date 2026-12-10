@@ -1,5 +1,16 @@
 import { describe, expect, test } from 'bun:test';
-import { decideQueued, decideReap, isForkRun, type VmWithJob } from '../src/core/decide';
+import {
+  decideAdopt,
+  decideQueued,
+  decideReap,
+  isForkRun,
+  type QueuedMatch,
+  type RunnerState,
+  runnerStateFor,
+  type Vm,
+  type VmRunner,
+  type VmSupply,
+} from '../src/core/decide';
 
 const base = {
   job: { id: 1, labels: ['self-hosted', 'runbox'] },
@@ -104,54 +115,159 @@ describe('isForkRun', () => {
 describe('decideReap', () => {
   const now = 1_800_000_000_000;
   const minute = 60_000;
-  const vmWith = (job: VmWithJob['job'], overrides: Partial<VmWithJob['vm']> = {}): VmWithJob => ({
+  const vmEntry = (runner: RunnerState, overrides: Partial<Vm> = {}): VmRunner => ({
     vm: { id: 'vm-1', name: 'runbox-1', createdAt: now - 60_000, ...overrides },
-    job,
+    runner,
   });
 
-  test('deletes a VM whose job completed', () => {
-    const entry = vmWith('completed');
-    expect(decideReap({ vms: [entry], now })).toEqual([{ vm: entry.vm, reason: 'job-completed' }]);
+  test('deletes a VM whose runner went idle past the grace window', () => {
+    const entry = vmEntry({ kind: 'idle', runnerId: 5 }, { createdAt: now - 15 * minute - 1 });
+    expect(decideReap({ vms: [entry], now })).toEqual([
+      { vm: entry.vm, reason: 'idle', runnerId: 5 },
+    ]);
   });
 
-  test('deletes a VM whose job is missing', () => {
-    const entry = vmWith('missing');
-    expect(decideReap({ vms: [entry], now })).toEqual([{ vm: entry.vm, reason: 'job-missing' }]);
+  test('keeps a VM whose idle runner is inside the grace window', () => {
+    const entry = vmEntry({ kind: 'idle', runnerId: 5 }, { createdAt: now - 5 * minute });
+    expect(decideReap({ vms: [entry], now })).toEqual([]);
   });
 
-  test('deletes a VM older than six hours even while in progress', () => {
-    const entry = vmWith('in_progress', { createdAt: now - 6 * 60 * minute - 1 });
-    expect(decideReap({ vms: [entry], now })).toEqual([{ vm: entry.vm, reason: 'max-lifetime' }]);
+  test('never reaps a busy runner before the max lifetime', () => {
+    const entry = vmEntry({ kind: 'busy', runnerId: 5 }, { createdAt: now - 5 * 60 * minute });
+    expect(decideReap({ vms: [entry], now })).toEqual([]);
   });
 
-  test('keeps a VM under six hours', () => {
-    expect(
-      decideReap({ vms: [vmWith('in_progress', { createdAt: now - 5 * 60 * minute })], now }),
-    ).toEqual([]);
+  test('reaps a VM with no runner after the grace window', () => {
+    const entry = vmEntry({ kind: 'absent' }, { createdAt: now - 10 * minute - 1 });
+    expect(decideReap({ vms: [entry], now })).toEqual([
+      { vm: entry.vm, reason: 'no-runner', runnerId: null },
+    ]);
   });
 
-  test('deletes a still-queued VM after ten minutes without a runner', () => {
-    const entry = vmWith('queued', { createdAt: now - 10 * minute - 1 });
-    expect(decideReap({ vms: [entry], now })).toEqual([{ vm: entry.vm, reason: 'no-runner' }]);
+  test('keeps a VM with no runner inside the grace window', () => {
+    const entry = vmEntry({ kind: 'absent' }, { createdAt: now - 5 * minute });
+    expect(decideReap({ vms: [entry], now })).toEqual([]);
   });
 
-  test('keeps a still-queued VM inside the grace window', () => {
-    expect(decideReap({ vms: [vmWith('queued', { createdAt: now - 5 * minute })], now })).toEqual(
-      [],
-    );
+  test('deletes a VM older than six hours even while busy, with its runner', () => {
+    const entry = vmEntry({ kind: 'busy', runnerId: 9 }, { createdAt: now - 6 * 60 * minute - 1 });
+    expect(decideReap({ vms: [entry], now })).toEqual([
+      { vm: entry.vm, reason: 'max-lifetime', runnerId: 9 },
+    ]);
   });
 
-  test('keeps an unknown-status VM while young, reaps it past the lifetime', () => {
-    expect(decideReap({ vms: [vmWith('unknown')], now })).toEqual([]);
-    const old = vmWith('unknown', { createdAt: now - 6 * 60 * minute - 1 });
-    expect(decideReap({ vms: [old], now })).toEqual([{ vm: old.vm, reason: 'max-lifetime' }]);
+  test('keeps an unknown-runner VM while young, reaps it past the lifetime with no runner', () => {
+    const young = vmEntry({ kind: 'unknown' });
+    expect(decideReap({ vms: [young], now })).toEqual([]);
+    const old = vmEntry({ kind: 'unknown' }, { createdAt: now - 6 * 60 * minute - 1 });
+    expect(decideReap({ vms: [old], now })).toEqual([
+      { vm: old.vm, reason: 'max-lifetime', runnerId: null },
+    ]);
   });
 
   test('handles several VMs in one pass', () => {
-    const done = vmWith('completed', { id: 'vm-a', name: 'runbox-a' });
-    const live = vmWith('in_progress', { id: 'vm-b', name: 'runbox-b' });
+    const done = vmEntry(
+      { kind: 'idle', runnerId: 1 },
+      { id: 'vm-a', name: 'runbox-a', createdAt: now - 16 * minute },
+    );
+    const live = vmEntry({ kind: 'busy', runnerId: 2 }, { id: 'vm-b', name: 'runbox-b' });
     expect(decideReap({ vms: [done, live], now })).toEqual([
-      { vm: done.vm, reason: 'job-completed' },
+      { vm: done.vm, reason: 'idle', runnerId: 1 },
     ]);
+  });
+});
+
+describe('runnerStateFor', () => {
+  test('is unknown when the runner list could not be read', () => {
+    expect(runnerStateFor({ vmName: 'runbox-1', runners: null })).toEqual({ kind: 'unknown' });
+  });
+
+  test('is absent when no runner has the VM name', () => {
+    expect(runnerStateFor({ vmName: 'runbox-1', runners: new Map() })).toEqual({ kind: 'absent' });
+  });
+
+  test('reports idle and busy with the runner id', () => {
+    const runners = new Map([
+      ['runbox-1', { id: 11, busy: false }],
+      ['runbox-2', { id: 12, busy: true }],
+    ]);
+    expect(runnerStateFor({ vmName: 'runbox-1', runners })).toEqual({ kind: 'idle', runnerId: 11 });
+    expect(runnerStateFor({ vmName: 'runbox-2', runners })).toEqual({ kind: 'busy', runnerId: 12 });
+  });
+});
+
+describe('decideAdopt', () => {
+  const queued = (id: number, label = 'runbox', repo = 'acme/widgets'): QueuedMatch => ({
+    id,
+    repo,
+    label,
+  });
+  const vm = (
+    name: string,
+    available: boolean,
+    label = 'runbox',
+    repo = 'acme/widgets',
+  ): VmSupply => ({
+    repo,
+    label,
+    name,
+    available,
+  });
+
+  test('starts every queued job when there is no supply', () => {
+    expect(decideAdopt({ queued: [queued(1), queued(2)], supply: [], liveVmNames: [] })).toEqual([
+      1, 2,
+    ]);
+  });
+
+  test('starts only the deficit below the idle supply', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(1), queued(2), queued(3)],
+        supply: [vm('runbox-90', true)],
+        liveVmNames: ['runbox-90'],
+      }),
+    ).toEqual([1, 2]);
+  });
+
+  test('starts nothing when supply covers demand', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(1)],
+        supply: [vm('runbox-90', true)],
+        liveVmNames: ['runbox-90'],
+      }),
+    ).toEqual([]);
+  });
+
+  test('does not start a job that already has its trigger VM', () => {
+    // Job 1 already has a booting VM (runbox-1), which counts as supply; job 2 needs one.
+    expect(
+      decideAdopt({
+        queued: [queued(1), queued(2)],
+        supply: [vm('runbox-1', true)],
+        liveVmNames: ['runbox-1'],
+      }),
+    ).toEqual([2]);
+  });
+
+  test('ignores busy supply', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(1)],
+        supply: [vm('runbox-90', false)],
+        liveVmNames: ['runbox-90'],
+      }),
+    ).toEqual([1]);
+  });
+
+  test('groups by repo and label independently', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(1, 'runbox', 'acme/widgets'), queued(2, 'runbox/cpu=8', 'acme/widgets')],
+        supply: [vm('runbox-90', true, 'runbox', 'acme/widgets')],
+        liveVmNames: ['runbox-90'],
+      }),
+    ).toEqual([2]);
   });
 });

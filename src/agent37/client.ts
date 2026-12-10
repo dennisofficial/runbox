@@ -38,10 +38,32 @@ export class Agent37Error extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The API `code` from the JSON error body, e.g. `instance_limit_reached`, when present. */
+    readonly code: string | null = null,
   ) {
     super(message);
     this.name = 'Agent37Error';
   }
+}
+
+/** Reads the API error code out of a JSON error body (`{code}` or `{error:{code}}`). */
+export function parseErrorCode(text: string): string | null {
+  try {
+    const body = JSON.parse(text) as unknown;
+    if (typeof body === 'string') return body;
+    if (body === null || typeof body !== 'object') return null;
+    const record = body as Record<string, unknown>;
+    if (typeof record.code === 'string') return record.code;
+    const error = record.error;
+    if (typeof error === 'string') return error;
+    if (error !== null && typeof error === 'object') {
+      const inner = (error as Record<string, unknown>).code;
+      if (typeof inner === 'string') return inner;
+    }
+  } catch {
+    // Not JSON: no structured code.
+  }
+  return null;
 }
 
 /**
@@ -123,6 +145,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     path: string,
     body?: unknown,
     headers: Record<string, string> = {},
+    retry: (status: number) => boolean = RETRYABLE,
   ): Promise<Response> => {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -136,7 +159,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
           },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
-        if (!RETRYABLE(response.status) || attempt === maxAttempts) return response;
+        if (!retry(response.status) || attempt === maxAttempts) return response;
         lastError = new Error(`agent37 ${method} ${path} -> ${response.status}`);
       } catch (error) {
         lastError = error;
@@ -149,6 +172,8 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
 
   return {
     async createVm({ name, spec, env, metadata, idempotencyKey }) {
+      // Create retries only on 429. A 503 `no_capacity` must not enter a backoff loop here: the
+      // job stays queued and the minute reconcile retries it when capacity frees.
       const response = await request(
         'POST',
         '/instances',
@@ -164,11 +189,14 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
           network: 'allow-all',
         },
         { 'idempotency-key': idempotencyKey },
+        (status) => status === 429,
       );
       if (!response.ok) {
+        const text = await response.text();
         throw new Agent37Error(
-          `agent37 create ${name} -> ${response.status} ${await response.text()}`,
+          `agent37 create ${name} -> ${response.status} ${text}`,
           response.status,
+          parseErrorCode(text),
         );
       }
       return toVm(instanceSchema.parse(await response.json()), name);

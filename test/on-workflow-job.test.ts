@@ -103,7 +103,7 @@ describe('handleQueued', () => {
     expect(agent37.created[0]?.env.RUNBOX_JIT).toBe('JIT-CONFIG');
   });
 
-  test('sets instance metadata so reconcile can read the job back', async () => {
+  test('sets instance metadata so reconcile can map the VM to its runner', async () => {
     const { agent37, deps } = setup();
     await handleQueued(deps, queuedEvent);
     expect(agent37.created[0]?.metadata).toEqual({
@@ -111,6 +111,7 @@ describe('handleQueued', () => {
       job_id: '42',
       repo: 'acme/widgets',
       installation_id: '7',
+      label: 'runbox',
     });
   });
 
@@ -195,8 +196,41 @@ describe('handleQueued', () => {
       ...queuedEvent,
       job: { id: 43, labels: ['runbox'] },
     });
-    expect(result).toEqual({ kind: 'skipped', reason: 'max-vms' });
+    expect(result).toEqual({ kind: 'deferred', reason: 'max-vms' });
     expect(agent37.created).toHaveLength(1);
+  });
+
+  test('defers on Agent37 quota without healing the template', async () => {
+    const agent37 = fakeAgent37();
+    agent37.createVm = async () => {
+      throw new Agent37Error(
+        'agent37 create runbox-42 -> 409 instance_limit_reached',
+        409,
+        'instance_limit_reached',
+      );
+    };
+    const { deps, ensureCalls } = setup({ agent37 });
+
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'deferred',
+      reason: 'agent37-quota',
+    });
+    expect(ensureCalls).toHaveLength(0);
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('defers on Agent37 no_capacity without healing the template', async () => {
+    const agent37 = fakeAgent37();
+    agent37.createVm = async () => {
+      throw new Agent37Error('agent37 create runbox-42 -> 503 no_capacity', 503, 'no_capacity');
+    };
+    const { deps, ensureCalls } = setup({ agent37 });
+
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'deferred',
+      reason: 'agent37-capacity',
+    });
+    expect(ensureCalls).toHaveLength(0);
   });
 
   test('ignores VMs whose name does not start with runbox- when counting', async () => {
@@ -220,12 +254,12 @@ describe('handleQueued', () => {
 });
 
 describe('handleCompleted', () => {
-  test('deletes the VM and records minutes', async () => {
+  test('deletes the VM that ran the job and records minutes', async () => {
     const { agent37, deps } = setup();
     await handleQueued(deps, queuedEvent);
     const result = await handleCompleted(deps, {
+      runnerName: 'runbox-42',
       job: {
-        id: 42,
         startedAt: '2026-12-09T10:00:00Z',
         completedAt: '2026-12-09T10:04:30Z',
       },
@@ -235,10 +269,52 @@ describe('handleCompleted', () => {
     expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
   });
 
+  test('deletes the VM named by runner_name, not the one the job id implies', async () => {
+    const { agent37, deps } = setup();
+    // Jobs 42 and 43 each created their own VM; job 42 ran on the VM created for job 43.
+    await handleQueued(deps, queuedEvent);
+    await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['self-hosted', 'runbox'] },
+    });
+
+    const result = await handleCompleted(deps, {
+      runnerName: 'runbox-43',
+      job: { startedAt: null, completedAt: null },
+    });
+
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-43', minutes: 0 });
+    expect((await agent37.listVms({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual([
+      'runbox-42',
+    ]);
+  });
+
+  test('deletes nothing when runner_name is empty (job cancelled before a runner)', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    const result = await handleCompleted(deps, {
+      runnerName: null,
+      job: { startedAt: null, completedAt: null },
+    });
+
+    expect(result).toEqual({ kind: 'skipped', reason: 'no-runbox-runner' });
+    expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(1);
+  });
+
+  test('ignores a runner that is not a runbox VM', async () => {
+    const { deps } = setup();
+    const result = await handleCompleted(deps, {
+      runnerName: 'other-runner',
+      job: { startedAt: null, completedAt: null },
+    });
+    expect(result).toEqual({ kind: 'skipped', reason: 'no-runbox-runner' });
+  });
+
   test('succeeds when the VM is already gone', async () => {
     const { deps } = setup();
     const result = await handleCompleted(deps, {
-      job: { id: 99, startedAt: null, completedAt: null },
+      runnerName: 'runbox-99',
+      job: { startedAt: null, completedAt: null },
     });
     expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0 });
   });

@@ -22,11 +22,12 @@ flowchart LR
   CRON["cron every minute"] --> REC["reconcile: reap VMs, adopt lost queued jobs"]
 ```
 
-- The VM is named `runbox-<github job id>`. Instance metadata holds `{ runbox, job_id, repo, installation_id }`.
-- A second `queued` event for the same job id does not create a second VM: the name lookup and the `Idempotency-Key: runbox-<job id>` header both guard it. A create conflict counts as already started.
-- A `completed` event deletes `runbox-<job id>`; a delete `404` (already gone) is a success.
+- A VM is capacity, not a job. Each matching `queued` job creates one VM named `runbox-<github job id>`, but GitHub gives a queued job to any idle runner with the same labels, so that VM may run another job. The runner name equals the VM name. Instance metadata holds `{ runbox, job_id, repo, installation_id, label }`; `job_id` is only the job that triggered the VM.
+- A second `queued` event for the same job id does not create a second VM: the name lookup and the `Idempotency-Key: runbox-<job id>` header both guard it. A duplicate-create conflict counts as already started.
+- When Agent37 answers `instance_limit_reached` (account memory quota) or `no_capacity`, or `RUNBOX_MAX_VMS` is reached, the job is deferred: it stays queued on GitHub and reconcile starts it, oldest first, when capacity frees.
+- A `completed` event deletes the VM named by `workflow_job.runner_name` (the VM that ran the job); a delete `404` (already gone) is a success. A job cancelled before it got a runner deletes nothing.
 - A queued job whose workflow run comes from a fork is skipped with reason `fork`: runbox never starts a VM for a fork's pull request.
-- Reconcile lists the app's installations (normally one), lists the queued `runbox` jobs and starts those without a VM, and reaps VMs whose GitHub job completed or is missing, that are older than six hours, or that are still queued ten minutes after creation.
+- Reconcile reads each repo's runner list. It reaps a VM with no registered runner after ten minutes (bootstrap failed, or the webhook was lost), a VM whose runner stayed idle for fifteen minutes (runner deleted first; if GitHub refuses because a job just took it, the VM stays), and any VM older than six hours. A busy runner is never reaped before six hours. Then it starts VMs only for queued jobs not covered by an idle or booting VM.
 
 ## `runs-on` syntax
 
@@ -45,7 +46,7 @@ Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the Git
 
 1. Create a Vercel project from this repository. Set every env var below in the project.
 2. Register a GitHub App and install it on the repositories that need runners. Set the App id and private key as `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`.
-   - Permissions: **Administration: read and write** (JIT runner registration), **Actions: read** (job status and queued jobs), **Metadata: read**.
+   - Permissions: **Administration: read and write** (JIT runner registration, runner list and delete), **Actions: read** (queued jobs and fork check), **Metadata: read**.
    - Webhook event: **Workflow job** (`workflow_job`). Webhook URL: `https://<deployment>/api/github/webhook`. Set `GITHUB_WEBHOOK_SECRET` to the App's webhook secret.
 3. Set `AGENT37_API_KEY` to the company's Agent37 workspace key. Set `RUNBOX_TEMPLATE` to the Agent37 template built from the runner image (see [Runner image and template](#runner-image-and-template)).
 4. Add a Vercel cron for `GET /api/cron/reconcile` every minute (already in `vercel.json`). Set `CRON_SECRET`; Vercel sends it as the bearer token.
@@ -119,7 +120,7 @@ bun run smoke     # live Agent37 check; needs AGENT37_API_KEY and RUNBOX_TEMPLAT
 | `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure            |
 | `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                      |
 | `src/agent37/client.ts`          | Agent37 control-plane client                            |
-| `src/github/app.ts`              | webhook verify, installation tokens, JIT, job status    |
+| `src/github/app.ts`              | webhook verify, installation tokens, JIT, runners       |
 | `src/register/manifest.ts`       | App manifest and register env, pure                     |
 | `scripts/register-app.ts`        | one-shot GitHub App manifest flow server                |
 | `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy)   |

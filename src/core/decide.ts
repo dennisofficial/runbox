@@ -49,46 +49,124 @@ export type Vm = {
   createdAt: number;
 };
 
-/** Job state comes from GitHub. `unknown` means the VM metadata had no usable job reference. */
-export type JobLifecycle = 'queued' | 'in_progress' | 'completed' | 'missing' | 'unknown';
+/** A registered GitHub runner for a VM's name, reduced to what the reap decision reads. */
+export type RunnerInfo = {
+  id: number;
+  busy: boolean;
+};
 
-export type VmWithJob = {
+/** What the repo's runner list says about one VM. `unknown` = the list could not be read. */
+export type RunnerState =
+  | { kind: 'absent' }
+  | { kind: 'idle'; runnerId: number }
+  | { kind: 'busy'; runnerId: number }
+  | { kind: 'unknown' };
+
+export type VmRunner = {
   vm: Vm;
-  job: JobLifecycle;
+  runner: RunnerState;
 };
 
 export const MAX_LIFETIME_MS = 6 * 60 * 60 * 1000;
 export const NO_RUNNER_GRACE_MS = 10 * 60 * 1000;
+export const IDLE_GRACE_MS = 15 * 60 * 1000;
 
-export type ReapReason = 'job-completed' | 'job-missing' | 'max-lifetime' | 'no-runner';
+export type ReapReason = 'idle' | 'max-lifetime' | 'no-runner';
 
 export type ReapDecision = {
   vm: Vm;
   reason: ReapReason;
+  /** The runner to delete before the VM, when a runner is registered. */
+  runnerId: number | null;
 };
 
+const runnerIdOf = (runner: RunnerState): number | null =>
+  runner.kind === 'idle' || runner.kind === 'busy' ? runner.runnerId : null;
+
 /**
- * A VM is reaped when its job completed, its job is missing, it is older than six hours, or the
- * job is still queued ten minutes after the VM was created (no runner picked it up).
+ * A VM is reaped when its runner went idle past the grace window (more VMs than jobs), when no
+ * runner registered within the grace window (bootstrap failed or the webhook was lost), or past
+ * the max lifetime. A busy runner is never reaped except at max lifetime.
  */
-export function decideReap(input: { vms: VmWithJob[]; now: number }): ReapDecision[] {
+export function decideReap(input: { vms: VmRunner[]; now: number }): ReapDecision[] {
   const decisions: ReapDecision[] = [];
-  for (const { vm, job } of input.vms) {
-    if (job === 'completed') {
-      decisions.push({ vm, reason: 'job-completed' });
+  for (const { vm, runner } of input.vms) {
+    const age = input.now - vm.createdAt;
+    if (age > MAX_LIFETIME_MS) {
+      decisions.push({ vm, reason: 'max-lifetime', runnerId: runnerIdOf(runner) });
       continue;
     }
-    if (job === 'missing') {
-      decisions.push({ vm, reason: 'job-missing' });
+    if (runner.kind === 'absent' && age > NO_RUNNER_GRACE_MS) {
+      decisions.push({ vm, reason: 'no-runner', runnerId: null });
       continue;
     }
-    if (input.now - vm.createdAt > MAX_LIFETIME_MS) {
-      decisions.push({ vm, reason: 'max-lifetime' });
-      continue;
-    }
-    if (job === 'queued' && input.now - vm.createdAt > NO_RUNNER_GRACE_MS) {
-      decisions.push({ vm, reason: 'no-runner' });
+    if (runner.kind === 'idle' && age > IDLE_GRACE_MS) {
+      decisions.push({ vm, reason: 'idle', runnerId: runner.runnerId });
     }
   }
   return decisions;
+}
+
+/** Resolves a VM's runner state from its repo's runner list. `null` means the list is unreadable. */
+export function runnerStateFor(input: {
+  vmName: string;
+  runners: Map<string, RunnerInfo> | null;
+}): RunnerState {
+  if (input.runners === null) return { kind: 'unknown' };
+  const runner = input.runners.get(input.vmName);
+  if (runner === undefined) return { kind: 'absent' };
+  return runner.busy
+    ? { kind: 'busy', runnerId: runner.id }
+    : { kind: 'idle', runnerId: runner.id };
+}
+
+/** A queued job this controller can run, tagged with its repo and its canonical runbox label. */
+export type QueuedMatch = {
+  id: number;
+  repo: string;
+  label: string;
+};
+
+/** A runbox VM and whether it can take a queued job now (idle runner, or still booting). */
+export type VmSupply = {
+  repo: string;
+  label: string;
+  name: string;
+  available: boolean;
+};
+
+/**
+ * Adoption keeps supply in step with demand. For each repo and label, start a VM only for the
+ * queued jobs not covered by an idle or booting VM, so a backlog does not create one VM per job.
+ * A job that already has its trigger VM is skipped: that VM is part of the supply.
+ */
+export function decideAdopt(input: {
+  queued: QueuedMatch[];
+  supply: VmSupply[];
+  liveVmNames: string[];
+}): number[] {
+  const live = new Set(input.liveVmNames);
+  const availableByGroup = new Map<string, number>();
+  for (const vm of input.supply) {
+    if (!vm.available) continue;
+    const key = `${vm.repo}\n${vm.label}`;
+    availableByGroup.set(key, (availableByGroup.get(key) ?? 0) + 1);
+  }
+
+  const groups = new Map<string, QueuedMatch[]>();
+  for (const job of input.queued) {
+    const key = `${job.repo}\n${job.label}`;
+    const list = groups.get(key) ?? [];
+    list.push(job);
+    groups.set(key, list);
+  }
+
+  const toStart: number[] = [];
+  for (const [key, jobs] of groups) {
+    const available = availableByGroup.get(key) ?? 0;
+    const deficit = Math.max(0, jobs.length - available);
+    const needVm = jobs.filter((job) => !live.has(`runbox-${job.id}`));
+    for (const job of needVm.slice(0, deficit)) toStart.push(job.id);
+  }
+  return toStart;
 }
