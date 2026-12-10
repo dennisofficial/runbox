@@ -2,6 +2,7 @@ import { App } from '@octokit/app';
 import { Webhooks } from '@octokit/webhooks';
 import { z } from 'zod';
 import { isForkRun as forkRun } from '../core/decide';
+import { parseRunsOn } from '../core/label';
 
 /** GitHub side: webhook signature check, installation tokens, JIT runner config, queued jobs. */
 
@@ -39,7 +40,9 @@ export type GithubPort = {
     owner: string;
     repo: string;
     runId: number;
-  }): Promise<boolean>;
+    /** The run's head repository, when the webhook payload carries it; used if the API fails. */
+    headRepoFullName?: string | null;
+  }): Promise<boolean | null>;
   listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
   listRunners(input: {
     installationId: number;
@@ -132,16 +135,126 @@ const runSchema = z.object({
 
 /** One queued run page is enough for the controller: a busy repo refills on the next minute. */
 const QUEUED_RUN_PAGE = 20;
+/** A still-queued job whose run already moved on is invisible to a status=queued query. */
+const QUEUED_RUN_STATUSES = ['queued', 'in_progress'] as const;
+
+/** The slice of an Octokit instance these queries use, so tests can inject a fake one. */
+export type GithubRequester = {
+  request(route: string, parameters?: Record<string, unknown>): Promise<{ data: unknown }>;
+};
+
+/**
+ * The GitHub App is built once per process and kept at module scope, so its installation-token
+ * cache survives between requests instead of fetching a token on every webhook. `@octokit/app`
+ * refreshes the cached token before it expires, so a stale token is never reused.
+ */
+let sharedApp: { signature: string; app: App } | null = null;
+const appFor = (appId: number, privateKey: string): App => {
+  const signature = `${appId}:${privateKey}`;
+  if (sharedApp !== null && sharedApp.signature === signature) return sharedApp.app;
+  const app = new App({ appId, privateKey });
+  sharedApp = { signature, app };
+  return app;
+};
+
+/**
+ * Every queued git job across the installation's repos, in a run that is queued or already
+ * in_progress (a sibling job started, so the run moved on but its queued job is still waiting).
+ * Only jobs that are themselves `queued` and carry a runbox `runs-on` label are kept.
+ */
+export async function fetchQueuedJobs(octokit: GithubRequester): Promise<GithubJob[]> {
+  const reposResponse = await octokit.request('GET /installation/repositories', { per_page: 100 });
+  const repos = installationReposSchema.parse(reposResponse.data).repositories;
+  const queued: GithubJob[] = [];
+  for (const repo of repos) {
+    const owner = repo.owner.login;
+    const runPages = await Promise.all(
+      QUEUED_RUN_STATUSES.map((status) =>
+        octokit.request('GET /repos/{owner}/{repo}/actions/runs', {
+          owner,
+          repo: repo.name,
+          status,
+          per_page: QUEUED_RUN_PAGE,
+        }),
+      ),
+    );
+    const runs = new Map<number, string>();
+    for (const page of runPages) {
+      for (const run of queuedRunsSchema.parse(page.data).workflow_runs) {
+        runs.set(run.id, run.created_at);
+      }
+    }
+    for (const [runId, createdAt] of runs) {
+      const jobsResponse = await octokit.request(
+        'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
+        { owner, repo: repo.name, run_id: runId, per_page: 100 },
+      );
+      for (const job of jobsSchema.parse(jobsResponse.data).jobs) {
+        if (job.status !== 'queued') continue;
+        if (parseRunsOn(job.labels) === null) continue;
+        queued.push({
+          id: job.id,
+          labels: job.labels,
+          owner,
+          repo: repo.name,
+          repoIsPublic: !repo.private,
+          runId,
+          createdAt: Date.parse(createdAt),
+        });
+      }
+    }
+  }
+  return queued;
+}
+
+/**
+ * Whether a run comes from a fork. It retries the run lookup once; if both attempts fail it falls
+ * back to the head repository the webhook payload carried. When that is absent the run is
+ * undecided (`null`), so the caller can defer the job instead of failing the webhook. A fork is
+ * never started.
+ */
+export async function resolveForkRun(
+  octokit: GithubRequester,
+  input: { owner: string; repo: string; runId: number; headRepoFullName?: string | null },
+): Promise<boolean | null> {
+  const repoFullName = `${input.owner}/${input.repo}`;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const response = await octokit.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}', {
+        owner: input.owner,
+        repo: input.repo,
+        run_id: input.runId,
+      });
+      const headRepository = runSchema.parse(response.data).head_repository ?? null;
+      return forkRun({
+        headRepositoryFullName: headRepository === null ? null : headRepository.full_name,
+        repoFullName,
+      });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (input.headRepoFullName !== undefined && input.headRepoFullName !== null) {
+    return forkRun({ headRepositoryFullName: input.headRepoFullName, repoFullName });
+  }
+  const reason = lastError instanceof Error ? lastError.message : 'unknown error';
+  console.log(
+    `runbox: fork check undecided for run=${input.runId} repo=${repoFullName}: ${reason}`,
+  );
+  return null;
+}
 
 export function createGithubApp(input: {
   appId: number;
   privateKey: string;
   webhookSecret: string;
 }): GithubPort {
-  const app = new App({ appId: input.appId, privateKey: input.privateKey });
+  const app = appFor(input.appId, input.privateKey);
   const verifyWebhook = createWebhookVerifier(input.webhookSecret);
 
-  const octokitFor = async (installationId: number) => app.getInstallationOctokit(installationId);
+  const octokitFor = async (installationId: number) =>
+    (await app.getInstallationOctokit(installationId)) as unknown as GithubRequester;
 
   return {
     verifyWebhook,
@@ -162,56 +275,14 @@ export function createGithubApp(input: {
       return jitResponseSchema.parse(response.data).encoded_jit_config;
     },
 
-    async isForkRun({ installationId, owner, repo, runId }) {
+    async isForkRun({ installationId, owner, repo, runId, headRepoFullName }) {
       const octokit = await octokitFor(installationId);
-      const response = await octokit.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}', {
-        owner,
-        repo,
-        run_id: runId,
-      });
-      const headRepository = runSchema.parse(response.data).head_repository ?? null;
-      return forkRun({
-        headRepositoryFullName: headRepository === null ? null : headRepository.full_name,
-        repoFullName: `${owner}/${repo}`,
-      });
+      return resolveForkRun(octokit, { owner, repo, runId, headRepoFullName });
     },
 
     async listQueuedJobs({ installationId }) {
       const octokit = await octokitFor(installationId);
-      const reposResponse = await octokit.request('GET /installation/repositories', {
-        per_page: 100,
-      });
-      const repos = installationReposSchema.parse(reposResponse.data).repositories;
-      const queued: GithubJob[] = [];
-      for (const repo of repos) {
-        const owner = repo.owner.login;
-        const runsResponse = await octokit.request('GET /repos/{owner}/{repo}/actions/runs', {
-          owner,
-          repo: repo.name,
-          status: 'queued',
-          per_page: QUEUED_RUN_PAGE,
-        });
-        const runs = queuedRunsSchema.parse(runsResponse.data).workflow_runs;
-        for (const run of runs) {
-          const jobsResponse = await octokit.request(
-            'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
-            { owner, repo: repo.name, run_id: run.id, per_page: 100 },
-          );
-          for (const job of jobsSchema.parse(jobsResponse.data).jobs) {
-            if (job.status !== 'queued') continue;
-            queued.push({
-              id: job.id,
-              labels: job.labels,
-              owner,
-              repo: repo.name,
-              repoIsPublic: !repo.private,
-              runId: run.id,
-              createdAt: Date.parse(run.created_at),
-            });
-          }
-        }
-      }
-      return queued;
+      return fetchQueuedJobs(octokit);
     },
 
     async listRunners({ installationId, owner, repo }) {

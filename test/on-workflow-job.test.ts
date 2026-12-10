@@ -328,6 +328,90 @@ describe('handleQueued', () => {
     await handleQueued(deps, queuedEvent);
     expect(jitCalls).toEqual([{ name: 'runbox-42', labels: ['self-hosted', 'runbox'] }]);
   });
+
+  test('skips a job whose labels are not runbox before any GitHub or Agent37 call', async () => {
+    const { agent37, deps } = setup();
+    let forkCalls = 0;
+    let listCalls = 0;
+    deps.github.isForkRun = async () => {
+      forkCalls += 1;
+      return false;
+    };
+    const realList = agent37.listVms.bind(agent37);
+    agent37.listVms = async (input) => {
+      listCalls += 1;
+      return realList(input);
+    };
+
+    const result = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 42, labels: ['ubuntu-latest'] },
+    });
+
+    expect(result).toEqual({ kind: 'skipped', reason: 'no-label' });
+    expect(forkCalls).toBe(0);
+    expect(listCalls).toBe(0);
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('defers a job whose fork status cannot be decided, instead of failing the webhook', async () => {
+    const { agent37, deps } = setup();
+    deps.github.isForkRun = async () => null;
+
+    const result = await handleQueued(deps, queuedEvent);
+
+    expect(result).toEqual({ kind: 'deferred', reason: 'fork-check' });
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('lists VMs before create and once more for the limit, and generates the JIT config before creating the VM', async () => {
+    const { agent37, deps } = setup();
+    const order: string[] = [];
+    const realJit = deps.github.generateJitConfig.bind(deps.github);
+    deps.github.generateJitConfig = async (input) => {
+      order.push('jit');
+      return realJit(input);
+    };
+    const realCreate = agent37.createVm.bind(agent37);
+    agent37.createVm = async (input) => {
+      order.push('create');
+      return realCreate(input);
+    };
+    let listCalls = 0;
+    const realList = agent37.listVms.bind(agent37);
+    agent37.listVms = async (input) => {
+      listCalls += 1;
+      return realList(input);
+    };
+
+    await handleQueued(deps, queuedEvent);
+
+    expect(listCalls).toBe(2);
+    expect(order).toEqual(['jit', 'create']);
+  });
+
+  test('checks the VM list and the fork status in the same pass', async () => {
+    const { agent37, deps } = setup();
+    let forkCalls = 0;
+    deps.github.isForkRun = async () => {
+      forkCalls += 1;
+      return false;
+    };
+    const seen: { forkDuringFirstList: boolean | null } = { forkDuringFirstList: null };
+    const realList = agent37.listVms.bind(agent37);
+    agent37.listVms = async (input) => {
+      if (seen.forkDuringFirstList === null) {
+        await Promise.resolve();
+        seen.forkDuringFirstList = forkCalls > 0;
+      }
+      return realList(input);
+    };
+
+    await handleQueued(deps, queuedEvent);
+
+    expect(seen.forkDuringFirstList).toBe(true);
+    expect(forkCalls).toBe(1);
+  });
 });
 
 describe('handleCompleted', () => {
