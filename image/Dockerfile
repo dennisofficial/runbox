@@ -2,9 +2,11 @@
 # (ghcr.io/actions/actions-runner, from actions/runner images/Dockerfile). That base is Ubuntu
 # 24.04 (noble) and already carries: the GitHub runner in /home/runner, git, jq, unzip, curl,
 # sudo, the static Docker binaries (docker, dockerd, buildx), and a `runner` user (uid 1001).
-# This file adds the ubuntu-24.04 toolset, the Docker Compose plugin, git-lfs, gh, and the
-# runbox entrypoint/shim. Do not add language toolchains (Node, Python, Java, .NET): jobs install
-# those with setup actions. The digest is pinned so an upstream tag change cannot alter a build.
+# This file adds the ubuntu-24.04 toolset, the Docker Compose plugin, git-lfs, gh, Node.js, Python
+# 3 with pip and venv, the Google Cloud CLI and kubectl, and the runbox entrypoint/shim. Node 22 and
+# Python 3 are preinstalled because a job runs them before any setup action (and GitHub's
+# ubuntu-24.04 image ships them). Other language toolchains (Java, .NET, Ruby) still come from setup
+# actions. The digest is pinned so an upstream tag change cannot alter a build.
 FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
 
 # The base image ends with USER runner. The runbox entrypoint starts dockerd and the runner as
@@ -49,6 +51,46 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
   && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/* \
   && gh --version
+
+# Node.js 22 LTS system-wide. GitHub's ubuntu-24.04 image defaults to Node 22 (runner-images
+# toolset-2404), and a job can run `node`, `npm` or `npx` before any setup action does. NodeSource
+# tracks the latest 22.x, which is what that default image does.
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+  && apt-get install -y --no-install-recommends nodejs \
+  && rm -rf /var/lib/apt/lists/* \
+  && node --version \
+  && npm --version
+
+# Python 3 with pip and venv. The base ships python3 but neither pip nor ensurepip, and every job
+# that touches Python assumes `python3 -m pip` and `python3 -m venv` work.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-venv \
+  && rm -rf /var/lib/apt/lists/* \
+  && python3 -m pip --version \
+  && python3 -m venv /tmp/venv-check \
+  && rm -rf /tmp/venv-check
+
+# Google Cloud CLI (gcloud, gsutil) and the GKE auth plugin the get-gke-credentials action needs to
+# write a kubeconfig. The deploy and infra jobs run `gcloud` directly; no setup action installs it.
+RUN curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
+      | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg \
+  && echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
+      > /etc/apt/sources.list.d/google-cloud-sdk.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends \
+      google-cloud-cli google-cloud-cli-gke-gcloud-auth-plugin \
+  && rm -rf /var/lib/apt/lists/* \
+  && gcloud --version
+
+# kubectl from the official Kubernetes apt repo, at the current stable minor as GitHub's image does.
+RUN minor="$(curl -fsSL --retry 3 https://dl.k8s.io/release/stable.txt | cut -d. -f1,2)" \
+  && curl -fsSL --retry 3 "https://pkgs.k8s.io/core:/stable:/${minor}/deb/Release.key" \
+      | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg \
+  && echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${minor}/deb/ /" \
+      > /etc/apt/sources.list.d/kubernetes.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends kubectl \
+  && rm -rf /var/lib/apt/lists/* \
+  && kubectl version --client
 
 # Lazy docker-in-docker: /usr/local/bin/docker shadows the base's static /usr/bin/docker and
 # starts the baked dockerd through sudo on first use. Agent37 gives the VM no systemd, so the

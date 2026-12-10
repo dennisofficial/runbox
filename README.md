@@ -54,7 +54,7 @@ Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the Git
 
 ## Runner image and template
 
-VMs boot from an Agent37 template built from `image/`. The image carries the apt command-line tools an `ubuntu-24.04` job expects, Docker (Engine, Compose, buildx), git, git-lfs, gh, and the GitHub runner pre-installed at `/opt/actions-runner`. A `runner` user has passwordless sudo and the docker group. Language toolchains are not baked in; jobs install them with setup actions.
+VMs boot from an Agent37 template built from `image/`. The image carries the apt command-line tools an `ubuntu-24.04` job expects, Node.js 22 and Python 3 with pip and venv, the Google Cloud CLI and kubectl, Docker (Engine, Compose, buildx), git, git-lfs, gh, and the GitHub runner pre-installed at `/home/runner`. A `runner` user has passwordless sudo and the docker group. Other language toolchains (Java, .NET, Ruby) are not baked in; jobs install them with setup actions.
 
 `.github/workflows/image.yml` builds `image/` and pushes `ghcr.io/dennisofficial/runbox-runner` (`sha-<short>` and `latest`) on a push to `main` that touches `image/**`, or on `workflow_dispatch`. The workflow needs no Agent37 key.
 
