@@ -1,5 +1,5 @@
 import { createAgent37Client } from '../agent37/client';
-import { type PoolLabelCounts, parsePool, poolCounts } from '../core/pool';
+import { type PoolCounts, parsePool, poolCounts } from '../core/pool';
 import { ownedVms } from '../core/scope';
 import type { Env } from '../env';
 import { createGithubApp, type GithubPort } from '../github/app';
@@ -21,7 +21,7 @@ export function createController(env: Env): {
   deps: ControllerDeps;
   github: GithubPort;
   reconcile: ReturnType<typeof createReconcile>;
-  poolStatus(): Promise<Record<string, PoolLabelCounts>>;
+  poolStatus(): Promise<PoolCounts>;
 } {
   const github = createGithubApp({
     appId: env.GITHUB_APP_ID,
@@ -38,6 +38,7 @@ export function createController(env: Env): {
     appId: env.GITHUB_APP_ID,
     pool: parsePool(env.RUNBOX_POOL),
     image: RUNNER_IMAGE,
+    perfShare: env.RUNBOX_PERF_SHARE,
   };
 
   const deps: ControllerDeps = {

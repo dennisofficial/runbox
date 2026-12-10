@@ -248,6 +248,7 @@ try {
   const created = await client.createVm({
     name: vmName,
     spec: DEFAULT_SPEC,
+    type: 'vm',
     env: {},
     metadata: {
       runbox: '1',
@@ -293,6 +294,7 @@ try {
       appId: SMOKE_APP_ID,
       pool: [],
       image,
+      perfShare: 0,
     },
     bootstrapScript: BOOTSTRAP_SCRIPT,
     ensureTemplate: async () => undefined,

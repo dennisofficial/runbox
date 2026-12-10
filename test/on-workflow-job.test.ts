@@ -7,7 +7,12 @@ import {
   handleQueued,
 } from '../src/service/on-workflow-job';
 
-type Created = { name: string; env: Record<string, string>; metadata: Record<string, string> };
+type Created = {
+  name: string;
+  type: string;
+  env: Record<string, string>;
+  metadata: Record<string, string>;
+};
 
 type FakeAgent37 = Agent37Port & {
   created: Created[];
@@ -24,8 +29,8 @@ const fakeAgent37 = (seed: Agent37Vm[] = []): FakeAgent37 => {
     created,
     started,
     metadataUpdates,
-    async createVm({ name, env, metadata }) {
-      created.push({ name, env, metadata });
+    async createVm({ name, type, env, metadata }) {
+      created.push({ name, type, env, metadata });
       const vm = { id: `vm-${name}`, name, status: 'running', createdAt: 0, metadata };
       vms.push(vm);
       return vm;
@@ -76,6 +81,7 @@ const setup = (
     appId: 123,
     pool: [],
     image: 'img',
+    perfShare: 0,
     ...options.settings,
   };
   const ensureCalls: string[] = [];
@@ -134,7 +140,17 @@ describe('handleQueued', () => {
       installation_id: '7',
       label: 'runbox',
       app_id: '123',
+      vm_type: 'vm',
     });
+  });
+
+  test('records the performance type in metadata, env and the create call', async () => {
+    const { agent37, deps } = setup({ settings: { perfShare: 1 } });
+    await handleQueued(deps, queuedEvent);
+
+    expect(agent37.created[0]?.type).toBe('performance');
+    expect(agent37.created[0]?.env.RUNBOX_VM_TYPE).toBe('performance');
+    expect(agent37.created[0]?.metadata.vm_type).toBe('performance');
   });
 
   test('is idempotent: a second queued does not create a second VM', async () => {
@@ -289,6 +305,7 @@ describe('handleQueued', () => {
     await agent37.createVm({
       name: 'atlas-keep',
       spec: { cpu: 4, mem: 8, disk: 30 },
+      type: 'vm',
       env: {},
       metadata: {},
       idempotencyKey: 'atlas-keep',
@@ -302,6 +319,7 @@ describe('handleQueued', () => {
     await agent37.createVm({
       name: 'runbox-999',
       spec: { cpu: 4, mem: 8, disk: 30 },
+      type: 'vm',
       env: {},
       metadata: { app_id: '456' },
       idempotencyKey: 'runbox-999',
@@ -556,6 +574,7 @@ describe('handleCompleted', () => {
     await agent37.createVm({
       name: 'runbox-42',
       spec: { cpu: 4, mem: 8, disk: 30 },
+      type: 'vm',
       env: {},
       metadata: { app_id: '456' },
       idempotencyKey: 'runbox-42',

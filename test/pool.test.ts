@@ -28,6 +28,7 @@ const vm = (overrides: Partial<PoolVm> = {}): PoolVm => ({
   image: IMAGE,
   claimed: false,
   jobId: null,
+  vmType: 'vm',
   ...overrides,
 });
 
@@ -70,19 +71,30 @@ describe('parsePool', () => {
 });
 
 describe('poolCounts', () => {
-  test('counts stopped, booting and claimed per label', () => {
+  test('counts stopped, booting and claimed per label; an untyped VM counts as vm', () => {
     const counts = poolCounts([
       vm(),
       vm({ id: 'b', status: 'running' }),
       vm({ id: 'c', status: 'running', claimed: true, jobId: 7 }),
       vm({ id: 'd', label: 'runbox/cpu=8/mem=16/disk=60' }),
     ]);
-    expect(counts.runbox).toEqual({ stopped: 1, booting: 1, claimed: 1 });
-    expect(counts['runbox/cpu=8/mem=16/disk=60']).toEqual({
+    expect(counts.runbox?.vm).toEqual({ stopped: 1, booting: 1, claimed: 1 });
+    expect(counts.runbox?.performance).toEqual({ stopped: 0, booting: 0, claimed: 0 });
+    expect(counts['runbox/cpu=8/mem=16/disk=60']?.vm).toEqual({
       stopped: 1,
       booting: 0,
       claimed: 0,
     });
+  });
+
+  test('splits one label by VM type', () => {
+    const counts = poolCounts([
+      vm({ id: 'a' }),
+      vm({ id: 'b', vmType: 'performance' }),
+      vm({ id: 'c', vmType: 'performance', status: 'running' }),
+    ]);
+    expect(counts.runbox?.vm).toEqual({ stopped: 1, booting: 0, claimed: 0 });
+    expect(counts.runbox?.performance).toEqual({ stopped: 1, booting: 1, claimed: 0 });
   });
 });
 

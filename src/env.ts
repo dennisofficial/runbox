@@ -11,6 +11,8 @@ const envSchema = z.object({
   RUNBOX_MAX_VMS: z.coerce.number().int().positive(),
   // Optional: a deployment that predates the pool has no RUNBOX_POOL and keeps working without one.
   RUNBOX_POOL: z.string().default(''),
+  // Optional: the probability that a new VM is a `performance` instance; unset means all `vm`.
+  RUNBOX_PERF_SHARE: z.coerce.number().min(0).max(1).default(0),
   RUNBOX_ALLOW_PUBLIC_REPOS: z.enum(['true', 'false']).transform((value) => value === 'true'),
   CRON_SECRET: z.string().min(1),
 });

@@ -48,6 +48,7 @@ try {
   const created = await client.createVm({
     name,
     spec: DEFAULT_SPEC,
+    type: 'vm',
     env: {},
     metadata,
     idempotencyKey: name,

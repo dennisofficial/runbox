@@ -19,6 +19,7 @@ import {
   type PoolVm,
 } from '../core/pool';
 import { ownedVms } from '../core/scope';
+import { chooseVmType } from '../core/vm-type';
 import type { GithubJob } from '../github/app';
 import { type ControllerSettings, type QueuedResult, RUNBOX_VM_PREFIX } from './on-workflow-job';
 import { isPoolVm, newPoolVmName, toPoolVm } from './pool';
@@ -253,11 +254,13 @@ async function maintainPool(
   });
   for (const { label, spec } of creates) {
     const name = newPoolVmName();
+    const vmType = chooseVmType({ share: deps.settings.perfShare, random: Math.random });
     try {
       await deps.agent37.createVm({
         name,
         spec,
-        env: {},
+        type: vmType,
+        env: { RUNBOX_VM_TYPE: vmType },
         metadata: {
           runbox: '1',
           app_id: String(deps.settings.appId),
@@ -265,6 +268,7 @@ async function maintainPool(
           label,
           image: deps.settings.image,
           state: 'booting',
+          vm_type: vmType,
         },
         idempotencyKey: name,
       });

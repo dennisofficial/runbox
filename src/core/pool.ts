@@ -1,4 +1,5 @@
 import { canonicalLabel, parseRunsOn, type RunnerSpec } from './label';
+import type { VmType } from './vm-type';
 
 /**
  * Pure decisions for the warm pool: a set of pre-booted, stopped VMs kept ready per label so a
@@ -50,19 +51,27 @@ export type PoolVm = {
   claimed: boolean;
   /** Metadata `job_id` recorded at claim, for adoption dedupe. Null until claimed. */
   jobId: number | null;
+  /** Metadata `vm_type`: the Agent37 instance type the VM was created as. */
+  vmType: VmType;
 };
 
 /** Pool counts per label, for the status endpoint: stopped, booting (running, unclaimed), claimed. */
 export type PoolLabelCounts = { stopped: number; booting: number; claimed: number };
 
-export function poolCounts(vms: readonly PoolVm[]): Record<string, PoolLabelCounts> {
-  const counts: Record<string, PoolLabelCounts> = {};
+/** Pool counts per label and VM type, for the status endpoint. */
+export type PoolCounts = Record<string, Record<VmType, PoolLabelCounts>>;
+
+const emptyCounts = (): PoolLabelCounts => ({ stopped: 0, booting: 0, claimed: 0 });
+
+export function poolCounts(vms: readonly PoolVm[]): PoolCounts {
+  const counts: PoolCounts = {};
   for (const vm of vms) {
-    const row = counts[vm.label] ?? { stopped: 0, booting: 0, claimed: 0 };
+    const byType = counts[vm.label] ?? { vm: emptyCounts(), performance: emptyCounts() };
+    counts[vm.label] = byType;
+    const row = byType[vm.vmType];
     if (vm.claimed) row.claimed += 1;
     else if (vm.status === 'stopped') row.stopped += 1;
     else if (vm.status === 'running') row.booting += 1;
-    counts[vm.label] = row;
   }
   return counts;
 }
