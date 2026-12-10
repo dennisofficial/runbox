@@ -2,7 +2,7 @@ name: image
 
 on:
   push:
-    branches: [main, runner-image]
+    branches: [main]
     paths:
       - "image/**"
       - ".github/workflows/image.yml"
