@@ -2,7 +2,7 @@ name: image
 
 on:
   push:
-    branches: [main]
+    branches: [main, runner-image]
     paths:
       - "image/**"
       - ".github/workflows/image.yml"
@@ -39,6 +39,8 @@ jobs:
           push: true
           # Agent37 pods are linux/amd64 only.
           platforms: linux/amd64
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.IMAGE }}:${{ steps.meta.outputs.sha_tag }}
             ${{ env.IMAGE }}:latest
