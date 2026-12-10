@@ -1,5 +1,41 @@
 import { describe, expect, test } from 'bun:test';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { BOOTSTRAP_SCRIPT } from '../src/runner/bootstrap';
+
+// The slice of the bootstrap script that links the image's baked tool cache. Run it in bash against
+// a fake layout so the test exercises the real shell code, not a copy of it.
+function linkFunction(): string {
+  const match = BOOTSTRAP_SCRIPT.match(/link_baked_tools\(\) \{[\s\S]*?\n\}\n/);
+  if (!match) throw new Error('link_baked_tools is missing from BOOTSTRAP_SCRIPT');
+  return match[0];
+}
+
+function runLink(baked: string, disk: string) {
+  const script = `set -euo pipefail\n${linkFunction()}DISK="${disk}"\nlink_baked_tools\n`;
+  const result = Bun.spawnSync(['bash', '-c', script], {
+    env: { ...process.env, RUNBOX_BAKED_TOOLCACHE: baked },
+  });
+  return result;
+}
+
+// Builds an /opt/hostedtoolcache-like root: <baked>/node/<version>/x64/ plus its x64.complete marker.
+function makeBaked(baked: string, versions: string[]) {
+  for (const version of versions) {
+    const bin = join(baked, 'node', version, 'x64', 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'node'), '#!/bin/sh\necho baked\n');
+    writeFileSync(join(baked, 'node', version, 'x64.complete'), '');
+  }
+}
 
 describe('bootstrap script', () => {
   test('matches src/runner/bootstrap.sh byte for byte', async () => {
@@ -71,5 +107,33 @@ describe('bootstrap script', () => {
     ]) {
       expect(BOOTSTRAP_SCRIPT).toContain(field);
     }
+  });
+
+  test('links baked tools into the disk tool cache without copying, idempotently', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runbox-link-'));
+    const baked = join(root, 'opt', 'hostedtoolcache');
+    const versions = ['22.20.0', '24.11.0'];
+    makeBaked(baked, versions);
+    const disk = join(root, 'disk');
+
+    expect(runLink(baked, disk).exitCode).toBe(0);
+    expect(runLink(baked, disk).exitCode).toBe(0); // a second run must not break the links
+
+    for (const version of versions) {
+      const link = join(disk, 'hostedtoolcache', 'node', version, 'x64');
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(realpathSync(link)).toBe(realpathSync(join(baked, 'node', version, 'x64')));
+      const marker = join(disk, 'hostedtoolcache', 'node', version, 'x64.complete');
+      expect(existsSync(marker)).toBe(true);
+      expect(lstatSync(marker).isSymbolicLink()).toBe(false);
+    }
+  });
+
+  test('is a no-op when the baked tool cache is absent (an older image)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runbox-link-empty-'));
+    const disk = join(root, 'disk');
+
+    expect(runLink(join(root, 'no-such-opt'), disk).exitCode).toBe(0);
+    expect(existsSync(join(disk, 'hostedtoolcache', 'node'))).toBe(false);
   });
 });

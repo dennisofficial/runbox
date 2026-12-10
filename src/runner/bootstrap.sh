@@ -164,6 +164,28 @@ RUNBOX_COMPLETED
   chmod 700 "$HOOK_DIR"/usage-*.sh 2>/dev/null || true
 }
 
+# Links the image's baked tool cache into the disk tool cache without copying. The image bakes
+# tools under /opt/hostedtoolcache (Node 22/24); setup actions look in RUNNER_TOOL_CACHE, so each
+# baked <tool>/<version>/<arch> marked by <arch>.complete gets a symlink there and a copied
+# .complete marker. A few symlinks, so it is safe to run before the runner starts, and a no-op
+# when the image has no baked cache (an older image).
+link_baked_tools() {
+  local baked="${RUNBOX_BAKED_TOOLCACHE:-/opt/hostedtoolcache}"
+  local marker tool version arch target
+  [ -d "$baked" ] || return 0
+  for marker in "$baked"/*/*/*.complete; do
+    [ -e "$marker" ] || continue
+    tool="$(basename "$(dirname "$(dirname "$marker")")")"
+    version="$(basename "$(dirname "$marker")")"
+    arch="$(basename "$marker" .complete)"
+    target="$baked/$tool/$version/$arch"
+    [ -d "$target" ] || continue
+    mkdir -p "$DISK/hostedtoolcache/$tool/$version"
+    ln -sfn "$target" "$DISK/hostedtoolcache/$tool/$version/$arch"
+    touch "$DISK/hostedtoolcache/$tool/$version/$arch.complete"
+  done
+}
+
 # Start the runner first. The image entrypoint starts dockerd at boot and the docker shim blocks
 # until the daemon answers, so docker readiness never holds the runner back. A job that needs
 # docker calls it and waits there instead.
@@ -184,6 +206,7 @@ fi
 # and tool downloads must live on the disk, or a large install fills / and fails with ENOSPC.
 DISK="${HOME:-/root}"
 mkdir -p "$DISK/_work" "$DISK/hostedtoolcache" "$DISK/tmp"
+link_baked_tools
 chmod 1777 "$DISK/tmp"
 # A bind mount, not a symlink: git resolves a symlink to the real path, so the checkout action's
 # includeIf rule for $RUNNER_HOME/_work stops matching and the clone loses its credentials.

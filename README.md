@@ -64,6 +64,8 @@ Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the Git
 
 VMs boot from an Agent37 template built from `image/`. The image carries the apt command-line tools an `ubuntu-24.04` job expects, Node.js 22 and Python 3 with pip and venv, the Google Cloud CLI and kubectl, Docker (Engine, Compose, buildx), git, git-lfs, gh, and the GitHub runner pre-installed at `/home/runner`. A `runner` user has passwordless sudo and the docker group. Other language toolchains (Java, .NET, Ruby) are not baked in; jobs install them with setup actions.
 
+The image also bakes a runner tool cache so setup actions resolve locally. `image/Dockerfile` unpacks the latest Node 22.x and Node 24.x into `/opt/hostedtoolcache/node/<version>/x64` (the layout `@actions/tool-cache` expects, with the `x64.complete` marker) and installs the latest stable Bun at `/usr/local/bin/bun` with a `bunx` symlink. `bootstrap.sh` symlinks each baked tool into the disk tool cache before the runner starts, so `actions/setup-node` with `node-version: 22` or `24` finds it with no download, and a job can run `bun` without a setup step. The system Node 22 shown above stays the default `node`. The versions are resolved and sha256-verified at build time; rebuild the image to pick up newer releases.
+
 `.github/workflows/image.yml` builds `image/` and pushes `ghcr.io/dennisofficial/runbox-runner` (`sha-<short>` and `latest`) on a push to `main` that touches `image/**`, or on `workflow_dispatch`. The workflow needs no Agent37 key.
 
 The deployment pins the image by digest in one place, `src/runner/image.ts` (`RUNNER_IMAGE`). A new image lands as a PR that updates that digest.
