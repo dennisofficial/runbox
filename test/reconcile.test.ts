@@ -21,6 +21,15 @@ const fakeAgent37 = (vms: Agent37Vm[]): Agent37Port & { deleted: string[] } => {
     async listVms({ prefix }) {
       return vms.filter((vm) => vm.name.startsWith(prefix));
     },
+    async getTemplate() {
+      return null;
+    },
+    async createTemplate() {
+      throw new Error('not used');
+    },
+    async updateTemplate() {
+      throw new Error('not used');
+    },
   };
 };
 

@@ -11,6 +11,12 @@ export type Agent37Vm = {
   metadata?: Record<string, string>;
 };
 
+export type Agent37Template = {
+  name: string;
+  revision: number | null;
+  imageRef: string | null;
+};
+
 export type Agent37Port = {
   createVm(input: {
     name: string;
@@ -22,6 +28,10 @@ export type Agent37Port = {
   exec(id: string, command: string): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   deleteVm(id: string): Promise<void>;
   listVms(input: { prefix: string }): Promise<Agent37Vm[]>;
+  /** The template, or null when the account has none with that name. */
+  getTemplate(name: string): Promise<Agent37Template | null>;
+  createTemplate(input: { name: string; imageRef: string }): Promise<Agent37Template>;
+  updateTemplate(input: { name: string; imageRef: string }): Promise<Agent37Template>;
 };
 
 export class Agent37Error extends Error {
@@ -80,8 +90,22 @@ const toVm = (input: z.infer<typeof instanceSchema>, fallbackName: string): Agen
 
 const RETRYABLE = (status: number) => status === 429 || status >= 500;
 
+const templateSchema = z.object({
+  name: z.string(),
+  revision: z.number().nullish(),
+  image_ref: z.string().nullish(),
+});
+
+const toTemplate = (input: z.infer<typeof templateSchema>): Agent37Template => ({
+  name: input.name,
+  revision: input.revision ?? null,
+  imageRef: input.image_ref ?? null,
+});
+
 export type Agent37ClientOptions = {
   apiKey: string;
+  /** Agent37 template every VM boots from (the runbox runner image). */
+  template: string;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   maxAttempts?: number;
@@ -129,7 +153,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
         'POST',
         '/instances',
         {
-          template: 'agent37-ubuntu',
+          template: options.template,
           type: 'vm',
           region: 'us',
           resources: toResources(spec),
@@ -184,6 +208,42 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
       return parsed.data
         .filter((instance) => instance.name?.startsWith(prefix) ?? false)
         .map((instance) => toVm(instance, ''));
+    },
+
+    async getTemplate(name) {
+      const response = await request('GET', `/templates/${encodeURIComponent(name)}`);
+      if (response.status === 404) return null;
+      if (!response.ok) {
+        throw new Agent37Error(
+          `agent37 template ${name} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
+      }
+      return toTemplate(templateSchema.parse(await response.json()));
+    },
+
+    async createTemplate({ name, imageRef }) {
+      const response = await request('POST', '/templates', { name, image_ref: imageRef });
+      if (!response.ok) {
+        throw new Agent37Error(
+          `agent37 create template ${name} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
+      }
+      return toTemplate(templateSchema.parse(await response.json()));
+    },
+
+    async updateTemplate({ name, imageRef }) {
+      const response = await request('PATCH', `/templates/${encodeURIComponent(name)}`, {
+        image_ref: imageRef,
+      });
+      if (!response.ok) {
+        throw new Agent37Error(
+          `agent37 update template ${name} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
+      }
+      return toTemplate(templateSchema.parse(await response.json()));
     },
   };
 }

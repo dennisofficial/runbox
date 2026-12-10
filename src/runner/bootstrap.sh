@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Runs inside the Agent37 VM. Starts exactly one JIT GitHub Actions runner, detached.
-# The JIT config arrives in RUNBOX_JIT (set as VM env at create) and is never echoed.
+# The runbox image ships the runner at /opt/actions-runner; the download below is the fallback
+# for a VM built from a stock template. The JIT config arrives in RUNBOX_JIT (set as VM env at
+# create) and is never echoed.
 set -Eeuo pipefail
 
 RUNNER_VERSION="2.338.2"
 RUNNER_SHA256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+PREBUILT_RUNNER="/opt/actions-runner"
 RUNNER_HOME="/opt/runbox-runner"
 LOG="/var/log/runbox-runner.log"
 
@@ -20,7 +23,12 @@ wait_for_docker() {
   return 1
 }
 
-install_runner() {
+choose_runner() {
+  if [ -x "$PREBUILT_RUNNER/run.sh" ] && [ -x "$PREBUILT_RUNNER/config.sh" ]; then
+    RUNNER_HOME="$PREBUILT_RUNNER"
+    echo "runbox: using pre-installed runner at $RUNNER_HOME"
+    return 0
+  fi
   mkdir -p "$RUNNER_HOME"
   cd "$RUNNER_HOME"
   if [ -x "$RUNNER_HOME/run.sh" ] && [ -x "$RUNNER_HOME/config.sh" ]; then
@@ -35,7 +43,7 @@ install_runner() {
 }
 
 wait_for_docker
-install_runner
+choose_runner
 
 if [ "${RUNBOX_PREPARE_ONLY:-}" = "1" ]; then
   echo "RUNBOX_PREPARE_OK"
