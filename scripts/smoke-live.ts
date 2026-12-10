@@ -1,6 +1,6 @@
 /**
  * Live smoke check against Agent37: create one VM from the runbox template, read its metadata
- * back through the list call, prove docker, check the image tools (unzip, jq) and the
+ * back through the list call, prove docker, check the image tools (unzip, zstd, jq) and the
  * pre-installed runner, print timings, delete the VM in a finally block and confirm with a list
  * call.
  *
@@ -74,7 +74,7 @@ try {
 
   const tools = await client.exec(
     created.id,
-    `set -e; unzip -v >/dev/null && echo "unzip ok"; jq --version; node --version; python3 -m pip --version; gcloud --version | head -1; kubectl version --client --output=yaml | grep gitVersion | head -1; test -x /home/runner/run.sh && echo "runner ok"`,
+    `set -e; unzip -v >/dev/null && echo "unzip ok"; zstd --version 2>&1; jq --version; node --version; python3 -m pip --version; gcloud --version | head -1; kubectl version --client --output=yaml | grep gitVersion | head -1; test -x /home/runner/run.sh && echo "runner ok"`,
   );
   console.log(
     `tools    exit=${tools.exitCode} ${tools.stdout.trim().replace(/\n/g, ' | ')} at ${elapsed()}${tools.stderr.trim() === '' ? '' : ` stderr=${tools.stderr.trim().slice(0, 300)}`}`,

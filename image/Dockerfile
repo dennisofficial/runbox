@@ -18,14 +18,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # The three package lists from actions/runner-images images/ubuntu/toolsets/toolset-2404.json
 # (apt.vital_packages, apt.common_packages, apt.cmd_packages), plus git-lfs, ca-certificates,
-# gnupg and procps. Every name resolves on 24.04; the base already satisfies a few, which apt
-# leaves alone. Language toolchains are not here on purpose.
+# gnupg, procps and zstd (actions/cache uses it instead of gzip when present). Every name resolves
+# on 24.04; the base already satisfies a few, which apt leaves alone. Language toolchains are not
+# here on purpose.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bzip2 curl g++ gcc make jq tar unzip wget \
       autoconf automake dbus dnsutils dpkg dpkg-dev fakeroot fonts-noto-color-emoji gnupg2 \
       iproute2 iputils-ping libyaml-dev libtool libssl-dev libicu-dev libsqlite3-dev locales \
       mercurial openssh-client p7zip-rar pkg-config python-is-python3 rpm texinfo tk tree tzdata \
-      upx xvfb xz-utils zsync \
+      upx xvfb xz-utils zstd zsync \
       acl aria2 binutils bison brotli libnss3-tools coreutils file findutils flex ftp haveged \
       lz4 m4 mediainfo netcat-openbsd net-tools p7zip-full parallel patchelf pigz pollinate rsync \
       shellcheck sphinxsearch sqlite3 ssh sshpass sudo systemd-coredump swig telnet time zip \
