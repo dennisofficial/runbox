@@ -74,7 +74,7 @@ try {
 
   const tools = await client.exec(
     created.id,
-    `set -e; unzip -v >/dev/null && echo "unzip ok"; jq --version; test -x /opt/actions-runner/run.sh && echo "runner ok"`,
+    `set -e; unzip -v >/dev/null && echo "unzip ok"; jq --version; test -x /home/runner/run.sh && echo "runner ok"`,
   );
   console.log(
     `tools    exit=${tools.exitCode} ${tools.stdout.trim().replace(/\n/g, ' | ')} at ${elapsed()}${tools.stderr.trim() === '' ? '' : ` stderr=${tools.stderr.trim().slice(0, 300)}`}`,
