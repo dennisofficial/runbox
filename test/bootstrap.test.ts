@@ -19,6 +19,12 @@ describe('bootstrap script', () => {
     expect(BOOTSTRAP_SCRIPT).toContain('PREBUILT_RUNNER="/home/runner"');
   });
 
+  test('puts the job work folder, temp and tool cache on the VM disk, not the small overlay', () => {
+    expect(BOOTSTRAP_SCRIPT).toContain('ln -s "$DISK/_work" "$RUNNER_HOME/_work"');
+    expect(BOOTSTRAP_SCRIPT).toContain('export TMPDIR="$DISK/tmp"');
+    expect(BOOTSTRAP_SCRIPT).toContain('export RUNNER_TOOL_CACHE="$DISK/hostedtoolcache"');
+  });
+
   test('writes and exports the job usage hooks for the runner', () => {
     expect(BOOTSTRAP_SCRIPT).toContain(
       'ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOOK_DIR/usage-started.sh"',
