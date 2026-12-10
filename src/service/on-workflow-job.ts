@@ -1,6 +1,7 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
 import { type RunnerSpec, runboxLabel } from '../core/label';
+import { isBeyondMaxVms } from '../core/limit';
 import { ownedVms } from '../core/scope';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
@@ -174,6 +175,18 @@ export async function handleQueued(
       }
       throw retryError;
     }
+  }
+
+  // Concurrent queued webhooks each passed the pre-create count and created a VM, so the limit
+  // can be overrun. Re-list and rank this VM: if it is past the limit, delete it before the JIT
+  // runner starts and leave the job queued for reconcile to adopt when capacity frees.
+  const ranked = ownedVms(
+    await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
+    deps.settings.appId,
+  );
+  if (isBeyondMaxVms({ vms: ranked, maxVms: deps.settings.maxVms, selfName: vmName })) {
+    await deps.agent37.deleteVm(vm.id);
+    return defer(event.job.id, 'max-vms');
   }
 
   const encoded = Buffer.from(deps.bootstrapScript, 'utf8').toString('base64');

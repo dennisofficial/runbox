@@ -18,4 +18,33 @@ describe('bootstrap script', () => {
   test('uses the official runner image path /home/runner', () => {
     expect(BOOTSTRAP_SCRIPT).toContain('PREBUILT_RUNNER="/home/runner"');
   });
+
+  test('writes and exports the job usage hooks for the runner', () => {
+    expect(BOOTSTRAP_SCRIPT).toContain(
+      'ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOOK_DIR/usage-started.sh"',
+    );
+    expect(BOOTSTRAP_SCRIPT).toContain(
+      'ACTIONS_RUNNER_HOOK_JOB_COMPLETED="$HOOK_DIR/usage-completed.sh"',
+    );
+    expect(BOOTSTRAP_SCRIPT).toContain('usage-sampler.sh');
+  });
+
+  test('the completed hook prints one JSON usage line after the prefix', () => {
+    for (const field of [
+      '"v":1',
+      '"cpus":',
+      '"mem_total_mb":',
+      '"disk_total_gb":',
+      '"seconds":',
+      '"samples":',
+      '"cpu_avg_pct":',
+      '"cpu_p95_pct":',
+      '"cpu_max_pct":',
+      '"mem_peak_mb":',
+      '"mem_p95_mb":',
+      '"disk_peak_gb":',
+    ]) {
+      expect(BOOTSTRAP_SCRIPT).toContain(field);
+    }
+  });
 });
