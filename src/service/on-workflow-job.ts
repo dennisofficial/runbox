@@ -1,35 +1,20 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
-import { canonicalLabel, type RunnerSpec, runboxLabel } from '../core/label';
+import { type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
-import {
-  CLAIM_DOCKER_TIMEOUT_MS,
-  claimProbe,
-  MAX_CLAIM_ATTEMPTS,
-  type PoolEntry,
-  pickClaimable,
-} from '../core/pool';
 import { ownedVms } from '../core/scope';
 import { chooseVmType, type VmType } from '../core/vm-type';
-import { isPoolVm, toPoolVm } from './pool';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
 
 /** Only instances whose name starts with this prefix belong to this deployment. */
 export const RUNBOX_VM_PREFIX = 'runbox-';
 
-/** The claim directory on a pool VM. The first exec to `mkdir` it wins; later claimers see it exist. */
-const CLAIM_DIR = '/root/.runbox-claim';
-
 export type ControllerSettings = {
   maxVms: number;
   allowPublicRepos: boolean;
   /** This deployment's GitHub App id. VMs are scoped by it on one shared Agent37 account. */
   appId: number;
-  /** Pre-booted, stopped pool VMs to keep per label. Empty means no pool. */
-  pool: PoolEntry[];
-  /** The pinned image a claimable pool VM must have been built from. */
-  image: string;
   /** Probability that a new VM is a `performance` instance, from `RUNBOX_PERF_SHARE`. */
   perfShare: number;
 };
@@ -56,8 +41,6 @@ export type ControllerDeps = {
   /** Re-syncs the Agent37 runner template with the pinned image; used once to heal a missing template. */
   ensureTemplate(): Promise<void>;
   now(): number;
-  /** Waits between `docker info` probes during a claim; tests pass a fake that advances `now`. */
-  sleep(ms: number): Promise<void>;
 };
 
 export type QueuedEvent = {
@@ -120,107 +103,6 @@ function bootstrapCommand(script: string, jit?: string): string {
   return `${base} && echo ${jitB64} | base64 -d > /tmp/runbox-jit && RUNBOX_JIT="$(cat /tmp/runbox-jit)" bash /tmp/runbox-bootstrap.sh; rc=$?; rm -f /tmp/runbox-jit; exit $rc`;
 }
 
-/**
- * Probes `docker info` on a just-started VM until it answers or the claim deadline passes. A
- * stopped VM greets docker in a few seconds; one still silent past CLAIM_DOCKER_TIMEOUT_MS is
- * abandoned. Returns false on the deadline, so the caller recycles the VM and claims another.
- */
-async function waitForDocker(deps: ControllerDeps, id: string): Promise<boolean> {
-  const started = deps.now();
-  for (;;) {
-    let ready = false;
-    try {
-      ready =
-        (
-          await deps.agent37.exec(id, 'docker info --format {{.ServerVersion}}', {
-            timeoutMs: CLAIM_DOCKER_TIMEOUT_MS,
-          })
-        ).exitCode === 0;
-    } catch {
-      // The VM is still booting, or the probe hit its own deadline; either way not ready yet.
-    }
-    const decision = claimProbe({ ready, elapsedMs: deps.now() - started });
-    if (decision === 'ready') return true;
-    if (decision === 'give-up') return false;
-    await deps.sleep(500);
-  }
-}
-
-/**
- * Claims a stopped pool VM for a job: start it, wait for docker, win the claim directory, record
- * the claim in metadata, then run the bootstrap with the job's JIT config. A VM too slow to boot
- * is deleted so reconcile refills the pool, and the next stopped VM is tried. Returns the VM name,
- * or null when no VM fits or every claim is lost, so the caller falls back to a cold create.
- */
-async function claimPoolVm(
-  deps: ControllerDeps,
-  input: {
-    live: Agent37Vm[];
-    installationId: number;
-    job: { id: number; labels: string[] };
-    repo: string;
-    spec: RunnerSpec;
-  },
-): Promise<string | null> {
-  const label = canonicalLabel(input.spec);
-  const poolVms = input.live.filter(isPoolVm).map(toPoolVm);
-  if (poolVms.length === 0) return null;
-  const exclude = new Set<string>();
-  const [owner = '', repoName = ''] = input.repo.split('/');
-
-  for (let attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt += 1) {
-    const target = pickClaimable({
-      vms: poolVms,
-      label,
-      image: deps.settings.image,
-      exclude,
-    });
-    if (target === null) return null;
-    exclude.add(target.name);
-    try {
-      await deps.agent37.startVm(target.id);
-      if (!(await waitForDocker(deps, target.id))) {
-        // Too slow to boot: drop it so reconcile refills the pool, and try the next stopped VM.
-        await deps.agent37.deleteVm(target.id).catch(() => undefined);
-        console.log(`runbox: pool ${target.name} did not answer docker in time, recycled`);
-        continue;
-      }
-      // First exec to create the claim directory wins; a loser sees it already exist (non-zero).
-      if ((await deps.agent37.exec(target.id, `mkdir ${CLAIM_DIR}`)).exitCode !== 0) continue;
-      await deps.agent37
-        .updateMetadata(target.id, {
-          pool: '1',
-          app_id: String(deps.settings.appId),
-          state: 'claimed',
-          job_id: String(input.job.id),
-          repo: input.repo,
-          installation_id: String(input.installationId),
-          label,
-          image: deps.settings.image,
-        })
-        .catch(() => undefined);
-      const jit = await deps.github.generateJitConfig({
-        installationId: input.installationId,
-        owner,
-        repo: repoName,
-        name: target.name,
-        labels: input.job.labels,
-      });
-      const result = await deps.agent37.exec(
-        target.id,
-        bootstrapCommand(deps.bootstrapScript, jit),
-      );
-      if (result.exitCode !== 0) {
-        throw new Error(`bootstrap failed for ${target.name}: ${result.stderr.slice(0, 500)}`);
-      }
-      return target.name;
-    } catch (error) {
-      console.log(`runbox: pool claim ${target.name} failed: ${(error as Error).message}`);
-    }
-  }
-  return null;
-}
-
 export async function handleQueued(
   deps: ControllerDeps,
   event: QueuedEvent,
@@ -232,17 +114,6 @@ export async function handleQueued(
   );
   if (live.some((vm) => vm.name === vmName)) {
     return { kind: 'already-started', vmName };
-  }
-
-  // A replayed webhook for a job already claimed onto a pool VM must not start it again.
-  const claimedVm = live.find(
-    (vm) =>
-      isPoolVm(vm) &&
-      vm.metadata?.state === 'claimed' &&
-      vm.metadata?.job_id === String(event.job.id),
-  );
-  if (claimedVm !== undefined) {
-    return { kind: 'already-started', vmName: claimedVm.name };
   }
 
   const [owner = '', repoName = ''] = event.repo.split('/');
@@ -266,19 +137,6 @@ export async function handleQueued(
   }
 
   const spec = decision.spec;
-
-  // A warm pool VM boots from a stopped snapshot in a few seconds. Claim one before paying for a
-  // cold create; on no fit or a lost claim, fall through to the cold path.
-  const claimed = await claimPoolVm(deps, {
-    live,
-    installationId: event.installationId,
-    job: event.job,
-    repo: event.repo,
-    spec,
-  });
-  if (claimed !== null) {
-    return { kind: 'started', vmName: claimed, spec };
-  }
 
   const label = runboxLabel(event.job.labels) ?? 'runbox';
   const vmType: VmType = chooseVmType({

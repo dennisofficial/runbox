@@ -13,12 +13,12 @@ const base = {
 };
 
 describe('loadEnv RUNBOX_POOL', () => {
-  test('treats a missing RUNBOX_POOL as no pool, so an older deployment keeps starting', () => {
-    expect(loadEnv(base).RUNBOX_POOL).toBe('');
+  test('ignores a set RUNBOX_POOL, so an older deployment keeps starting', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_POOL: '2xrunbox' })).not.toThrow();
   });
 
-  test('keeps a set RUNBOX_POOL', () => {
-    expect(loadEnv({ ...base, RUNBOX_POOL: '2xrunbox' }).RUNBOX_POOL).toBe('2xrunbox');
+  test('exposes no RUNBOX_POOL on the parsed env', () => {
+    expect('RUNBOX_POOL' in loadEnv({ ...base, RUNBOX_POOL: '2xrunbox' })).toBe(false);
   });
 });
 

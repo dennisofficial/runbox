@@ -35,22 +35,6 @@ export function runboxLabel(labels: string[]): string | null {
 }
 
 /**
- * The label a spec round-trips to: `runbox` for the default shape, else the full `runbox/...`
- * label. Two job labels that parse to the same spec share one pool entry, so the pool matches on
- * this label, not on the raw job label.
- */
-export function canonicalLabel(spec: RunnerSpec): string {
-  if (
-    spec.cpu === DEFAULT_SPEC.cpu &&
-    spec.mem === DEFAULT_SPEC.mem &&
-    spec.disk === DEFAULT_SPEC.disk
-  ) {
-    return 'runbox';
-  }
-  return `runbox/cpu=${spec.cpu}/mem=${spec.mem}/disk=${spec.disk}`;
-}
-
-/**
  * Returns the spec for the first `runbox` label, or null when no label starts with `runbox`
  * and when a `runbox/...` label is malformed (unknown key, bad or out-of-range value).
  */
