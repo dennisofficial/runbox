@@ -9,6 +9,8 @@ const envSchema = z.object({
   AGENT37_API_KEY: z.string().min(1),
   RUNBOX_TEMPLATE: z.string().min(1),
   RUNBOX_MAX_VMS: z.coerce.number().int().positive(),
+  // Optional: a deployment that predates the pool has no RUNBOX_POOL and keeps working without one.
+  RUNBOX_POOL: z.string().default(''),
   RUNBOX_ALLOW_PUBLIC_REPOS: z.enum(['true', 'false']).transform((value) => value === 'true'),
   CRON_SECRET: z.string().min(1),
 });

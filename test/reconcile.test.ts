@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Agent37Port, Agent37Vm } from '../src/agent37/client';
 import type { GithubJob } from '../src/github/app';
+import type { ControllerSettings } from '../src/service/on-workflow-job';
 import { createReconcile, type ReconcileDeps } from '../src/service/reconcile';
 
 const NOW = 1_800_000_000_000;
@@ -8,12 +9,28 @@ const MINUTE = 60_000;
 
 type Runner = { id: number; name: string; busy: boolean };
 
-const fakeAgent37 = (vms: Agent37Vm[]): Agent37Port & { deleted: string[] } => {
+const fakeAgent37 = (
+  vms: Agent37Vm[],
+): Agent37Port & {
+  deleted: string[];
+  started: string[];
+  stopped: string[];
+  created: Agent37Vm[];
+} => {
   const deleted: string[] = [];
+  const started: string[] = [];
+  const stopped: string[] = [];
+  const created: Agent37Vm[] = [];
   return {
     deleted,
-    async createVm() {
-      throw new Error('not used');
+    started,
+    stopped,
+    created,
+    async createVm({ name, metadata }) {
+      const vm = { id: `vm-${name}`, name, status: 'running', createdAt: NOW, metadata };
+      created.push(vm);
+      vms.push(vm);
+      return vm;
     },
     async exec() {
       return { exitCode: 0, stdout: '', stderr: '' };
@@ -21,6 +38,13 @@ const fakeAgent37 = (vms: Agent37Vm[]): Agent37Port & { deleted: string[] } => {
     async deleteVm(id) {
       deleted.push(id);
     },
+    async startVm(id) {
+      started.push(id);
+    },
+    async stopVm(id) {
+      stopped.push(id);
+    },
+    async updateMetadata() {},
     async listVms({ prefix }) {
       return vms.filter((vm) => vm.name.startsWith(prefix));
     },
@@ -42,6 +66,7 @@ const setup = (options: {
   runners?: Record<string, Runner[] | 'error'>;
   queued?: GithubJob[];
   deleteRunnerFails?: boolean;
+  settings?: Partial<ControllerSettings>;
 }) => {
   const agent37 = fakeAgent37(options.vms ?? []);
   const deletedRunners: Array<{ repo: string; runnerId: number }> = [];
@@ -68,7 +93,14 @@ const setup = (options: {
       },
     },
     agent37,
-    settings: { maxVms: 10, allowPublicRepos: false, appId: 123 },
+    settings: {
+      maxVms: 10,
+      allowPublicRepos: false,
+      appId: 123,
+      pool: [],
+      image: 'img',
+      ...options.settings,
+    },
     async startQueued(_installationId, job) {
       started.push(job.id);
       return { kind: 'started', vmName: `runbox-${job.id}`, spec: { cpu: 4, mem: 8, disk: 30 } };
@@ -294,5 +326,98 @@ describe('reconcile scoping', () => {
 
     expect(started).toEqual([55]);
     expect(summary.started).toBe(1);
+  });
+});
+
+const poolVm = (overrides: Partial<Agent37Vm> = {}): Agent37Vm => ({
+  id: 'pool-1',
+  name: 'runbox-pool-1',
+  status: 'stopped',
+  createdAt: NOW - MINUTE,
+  metadata: {
+    runbox: '1',
+    app_id: '123',
+    pool: '1',
+    label: 'runbox',
+    image: 'img',
+    state: 'stopped',
+  },
+  ...overrides,
+});
+
+describe('reconcile pool', () => {
+  test('refills the configured pool with stopped-ready VMs', async () => {
+    const { agent37, deps } = setup({
+      settings: {
+        pool: [{ count: 2, label: 'runbox', spec: { cpu: 4, mem: 8, disk: 30 } }],
+        image: 'img',
+      },
+    });
+    await createReconcile(deps)(NOW);
+
+    expect(agent37.created).toHaveLength(2);
+    expect(agent37.created[0]?.metadata).toMatchObject({
+      pool: '1',
+      label: 'runbox',
+      image: 'img',
+      state: 'booting',
+      app_id: '123',
+    });
+  });
+
+  test('stops a booting pool VM once docker is ready', async () => {
+    const { agent37, deps } = setup({
+      vms: [poolVm({ status: 'running', createdAt: NOW - MINUTE })],
+      settings: { image: 'img' },
+    });
+    await createReconcile(deps)(NOW);
+    expect(agent37.stopped).toEqual(['pool-1']);
+  });
+
+  test('deletes a pool VM built from another image', async () => {
+    const { agent37, deps } = setup({
+      vms: [poolVm({ metadata: { ...poolVm().metadata, image: 'old' } })],
+      settings: { image: 'img' },
+    });
+    const summary = await createReconcile(deps)(NOW);
+    expect(agent37.deleted).toEqual(['pool-1']);
+    expect(summary.deleted).toContainEqual({
+      vmName: 'runbox-pool-1',
+      reason: 'pool-image-changed',
+    });
+  });
+
+  test('never reaps a stopped pool VM for having no runner', async () => {
+    const { agent37, deps } = setup({
+      vms: [poolVm({ createdAt: NOW - 20 * MINUTE })],
+      settings: { image: 'img' },
+    });
+    const summary = await createReconcile(deps)(NOW);
+    expect(agent37.deleted).toEqual([]);
+    expect(summary.deleted).toEqual([]);
+  });
+
+  test('does not adopt a job a claimed pool VM already runs', async () => {
+    const { started, deps } = setup({
+      vms: [
+        poolVm({
+          status: 'running',
+          metadata: {
+            runbox: '1',
+            app_id: '123',
+            pool: '1',
+            label: 'runbox',
+            image: 'img',
+            state: 'claimed',
+            job_id: '55',
+            repo: 'acme/widgets',
+          },
+        }),
+      ],
+      settings: { image: 'img' },
+      queued: [queuedJob({ id: 55 })],
+    });
+    await createReconcile(deps)(NOW);
+    expect(started).toEqual([]);
   });
 });

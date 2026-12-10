@@ -96,16 +96,17 @@ Open `PUBLIC_URL/` and click **Create GitHub App**, then install it on the repos
 
 Every value is required. There are no defaults: a missing value is a startup error.
 
-| Variable                    | Meaning                                                      |
-| --------------------------- | ------------------------------------------------------------ |
-| `GITHUB_APP_ID`             | GitHub App id                                                |
-| `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)             |
-| `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                       |
-| `AGENT37_API_KEY`           | Agent37 workspace API key                                    |
-| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image)        |
-| `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                  |
-| `RUNBOX_ALLOW_PUBLIC_REPOS` | `true` or `false`: may jobs from public repositories run     |
-| `CRON_SECRET`               | Bearer token that Vercel cron sends to `/api/cron/reconcile` |
+| Variable                    | Meaning                                                                                     |
+| --------------------------- | ------------------------------------------------------------------------------------------- |
+| `GITHUB_APP_ID`             | GitHub App id                                                                               |
+| `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)                                            |
+| `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                                                      |
+| `AGENT37_API_KEY`           | Agent37 workspace API key                                                                   |
+| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image)                                       |
+| `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                                                 |
+| `RUNBOX_POOL`               | Optional warm pool, e.g. `6xrunbox,2xrunbox/cpu=4/mem=16/disk=80`; unset or empty = no pool |
+| `RUNBOX_ALLOW_PUBLIC_REPOS` | `true` or `false`: may jobs from public repositories run                                    |
+| `CRON_SECRET`               | Bearer token that Vercel cron sends to `/api/cron/reconcile`                                |
 
 ## Dev commands
 

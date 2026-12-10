@@ -64,6 +64,15 @@ const fakeClient = (
     async deleteVm() {
       throw new Error('not used');
     },
+    async startVm() {
+      throw new Error('not used');
+    },
+    async stopVm() {
+      throw new Error('not used');
+    },
+    async updateMetadata() {
+      throw new Error('not used');
+    },
     async listVms() {
       return [];
     },

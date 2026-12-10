@@ -13,7 +13,8 @@
     "test": "bun test",
     "register-app": "bun scripts/register-app.ts",
     "ensure-template": "bun scripts/ensure-template.ts",
-    "smoke": "bun scripts/smoke-live.ts"
+    "smoke": "bun scripts/smoke-live.ts",
+    "smoke-pool": "bun scripts/smoke-pool.ts"
   },
   "dependencies": {
     "@octokit/app": "^16.1.5",

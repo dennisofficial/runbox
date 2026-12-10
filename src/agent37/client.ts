@@ -25,8 +25,18 @@ export type Agent37Port = {
     metadata: Record<string, string>;
     idempotencyKey: string;
   }): Promise<Agent37Vm>;
-  exec(id: string, command: string): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  exec(
+    id: string,
+    command: string,
+    options?: { timeoutMs?: number },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   deleteVm(id: string): Promise<void>;
+  /** Starts a stopped VM. Returns once the API has accepted the start (the VM may still boot). */
+  startVm(id: string): Promise<void>;
+  /** Stops a running VM. A stopped VM bills disk only and frees its memory quota. */
+  stopVm(id: string): Promise<void>;
+  /** Merges keys into a VM's metadata, for recording the claim on a pool VM. */
+  updateMetadata(id: string, metadata: Record<string, string>): Promise<void>;
   listVms(input: { prefix: string }): Promise<Agent37Vm[]>;
   /** The template, or null when the account has none with that name. */
   getTemplate(name: string): Promise<Agent37Template | null>;
@@ -146,6 +156,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     body?: unknown,
     headers: Record<string, string> = {},
     retry: (status: number) => boolean = RETRYABLE,
+    signal?: AbortSignal,
   ): Promise<Response> => {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -158,12 +169,13 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
             ...headers,
           },
           body: body === undefined ? undefined : JSON.stringify(body),
+          ...(signal === undefined ? {} : { signal }),
         });
         if (!retry(response.status) || attempt === maxAttempts) return response;
         lastError = new Error(`agent37 ${method} ${path} -> ${response.status}`);
       } catch (error) {
         lastError = error;
-        if (attempt === maxAttempts) throw error;
+        if (signal?.aborted || attempt === maxAttempts) throw error;
       }
       await sleep(500 * 2 ** (attempt - 1));
     }
@@ -202,8 +214,22 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
       return toVm(instanceSchema.parse(await response.json()), name);
     },
 
-    async exec(id, command) {
-      const response = await request('POST', `/instances/${id}/exec`, { command });
+    async exec(id, command, options) {
+      // A bounded exec lets a claim abandon a VM that never answers instead of hanging on it.
+      const seconds =
+        options?.timeoutMs === undefined
+          ? undefined
+          : Math.max(1, Math.ceil(options.timeoutMs / 1000));
+      const signal =
+        options?.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+      const response = await request(
+        'POST',
+        `/instances/${id}/exec`,
+        seconds === undefined ? { command } : { command, timeout: seconds },
+        {},
+        () => false,
+        signal,
+      );
       if (!response.ok) {
         throw new Agent37Error(
           `agent37 exec ${id} -> ${response.status} ${await response.text()}`,
@@ -219,6 +245,38 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
       if (!response.ok && response.status !== 404) {
         throw new Agent37Error(
           `agent37 delete ${id} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
+      }
+    },
+
+    async startVm(id) {
+      // 200 when it starts, 202 while it relocates. Both mean the start was accepted.
+      const response = await request('POST', `/instances/${id}/start`);
+      if (!response.ok) {
+        throw new Agent37Error(
+          `agent37 start ${id} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
+      }
+    },
+
+    async stopVm(id) {
+      const response = await request('POST', `/instances/${id}/stop`);
+      if (!response.ok && response.status !== 404) {
+        throw new Agent37Error(
+          `agent37 stop ${id} -> ${response.status} ${await response.text()}`,
+          response.status,
+        );
+      }
+    },
+
+    async updateMetadata(id, metadata) {
+      // PATCH merges metadata keys; a not-found VM is not an error for best-effort bookkeeping.
+      const response = await request('PATCH', `/instances/${id}`, { metadata });
+      if (!response.ok && response.status !== 404) {
+        throw new Agent37Error(
+          `agent37 metadata ${id} -> ${response.status} ${await response.text()}`,
           response.status,
         );
       }
