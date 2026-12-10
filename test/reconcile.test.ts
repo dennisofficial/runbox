@@ -97,6 +97,7 @@ const queuedJob = (overrides: Partial<GithubJob> = {}): GithubJob => ({
   repo: 'widgets',
   repoIsPublic: false,
   runId: 900,
+  createdAt: NOW,
   ...overrides,
 });
 
@@ -227,5 +228,17 @@ describe('reconcile adopt', () => {
     });
     await createReconcile(deps)(NOW);
     expect(started).toEqual([]);
+  });
+
+  test('starts deferred jobs oldest first', async () => {
+    const { started, deps } = setup({
+      queued: [
+        queuedJob({ id: 60, createdAt: NOW }),
+        queuedJob({ id: 58, createdAt: NOW - 10 * MINUTE }),
+        queuedJob({ id: 59, createdAt: NOW - 5 * MINUTE }),
+      ],
+    });
+    await createReconcile(deps)(NOW);
+    expect(started).toEqual([58, 59, 60]);
   });
 });

@@ -47,9 +47,25 @@ export type QueuedEvent = {
 export type QueuedResult =
   | { kind: 'started'; vmName: string; spec: RunnerSpec }
   | { kind: 'already-started'; vmName: string }
-  | { kind: 'skipped'; reason: string };
+  | { kind: 'skipped'; reason: string }
+  | { kind: 'deferred'; reason: DeferReason };
+
+export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'max-vms';
 
 export const vmNameFor = (jobId: number): string => `${RUNBOX_VM_PREFIX}${jobId}`;
+
+/** One log line per deferral, so a full quota or region shows in the deployment logs. */
+const defer = (jobId: number, reason: DeferReason): QueuedResult => {
+  console.log(`runbox: defer job=${jobId} reason=${reason}`);
+  return { kind: 'deferred', reason };
+};
+
+/** Maps a typed Agent37 create error to a deferral, or null when it is not a capacity problem. */
+const capacityReason = (error: Agent37Error): DeferReason | null => {
+  if (error.code === 'instance_limit_reached') return 'agent37-quota';
+  if (error.code === 'no_capacity') return 'agent37-capacity';
+  return null;
+};
 
 /**
  * Metadata ties the VM to its trigger job and to the repo whose runner list reconcile reads it
@@ -94,6 +110,7 @@ export async function handleQueued(
     runFromFork,
   });
   if (decision.kind === 'skip') {
+    if (decision.reason === 'max-vms') return defer(event.job.id, 'max-vms');
     return { kind: 'skipped', reason: decision.reason };
   }
 
@@ -120,18 +137,25 @@ export async function handleQueued(
   try {
     vm = await createVm();
   } catch (error) {
+    if (!(error instanceof Agent37Error)) throw error;
+    // A full account or region is not a failed job: leave it queued for the minute reconcile.
+    const deferred = capacityReason(error);
+    if (deferred !== null) return defer(event.job.id, deferred);
     // A replayed create for the same job is not an error: the first attempt already started it.
-    if (error instanceof Agent37Error && error.status === 409) {
+    if (error.status === 409) {
       return { kind: 'already-started', vmName };
     }
     // A missing or stale template is healed once here, then the create is retried once.
-    if (!(error instanceof Agent37Error)) throw error;
     await deps.ensureTemplate();
     try {
       vm = await createVm();
     } catch (retryError) {
-      if (retryError instanceof Agent37Error && retryError.status === 409) {
-        return { kind: 'already-started', vmName };
+      if (retryError instanceof Agent37Error) {
+        const retryDeferred = capacityReason(retryError);
+        if (retryDeferred !== null) return defer(event.job.id, retryDeferred);
+        if (retryError.status === 409) {
+          return { kind: 'already-started', vmName };
+        }
       }
       throw retryError;
     }

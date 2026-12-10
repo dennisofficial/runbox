@@ -178,9 +178,11 @@ async function adoptQueuedJobs(
   summary: ReconcileSummary,
 ): Promise<void> {
   const queued = await deps.github.listQueuedJobs({ installationId });
+  // Oldest first: a deferred job keeps its place as capacity frees over the next minutes.
+  const ordered = [...queued].sort((a, b) => a.createdAt - b.createdAt);
   const matches: QueuedMatch[] = [];
   const byId = new Map<number, GithubJob>();
-  for (const job of queued) {
+  for (const job of ordered) {
     if (parseRunsOn(job.labels) === null) continue;
     const label = runboxLabel(job.labels);
     if (label === null) continue;

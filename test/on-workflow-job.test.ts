@@ -196,8 +196,41 @@ describe('handleQueued', () => {
       ...queuedEvent,
       job: { id: 43, labels: ['runbox'] },
     });
-    expect(result).toEqual({ kind: 'skipped', reason: 'max-vms' });
+    expect(result).toEqual({ kind: 'deferred', reason: 'max-vms' });
     expect(agent37.created).toHaveLength(1);
+  });
+
+  test('defers on Agent37 quota without healing the template', async () => {
+    const agent37 = fakeAgent37();
+    agent37.createVm = async () => {
+      throw new Agent37Error(
+        'agent37 create runbox-42 -> 409 instance_limit_reached',
+        409,
+        'instance_limit_reached',
+      );
+    };
+    const { deps, ensureCalls } = setup({ agent37 });
+
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'deferred',
+      reason: 'agent37-quota',
+    });
+    expect(ensureCalls).toHaveLength(0);
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('defers on Agent37 no_capacity without healing the template', async () => {
+    const agent37 = fakeAgent37();
+    agent37.createVm = async () => {
+      throw new Agent37Error('agent37 create runbox-42 -> 503 no_capacity', 503, 'no_capacity');
+    };
+    const { deps, ensureCalls } = setup({ agent37 });
+
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'deferred',
+      reason: 'agent37-capacity',
+    });
+    expect(ensureCalls).toHaveLength(0);
   });
 
   test('ignores VMs whose name does not start with runbox- when counting', async () => {

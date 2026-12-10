@@ -12,6 +12,8 @@ export type GithubJob = {
   repo: string;
   repoIsPublic: boolean;
   runId: number;
+  /** Epoch ms the run was created; reconcile starts the oldest deferred job first. */
+  createdAt: number;
 };
 
 export type GithubRunner = {
@@ -88,7 +90,7 @@ const installationReposSchema = z.object({
 });
 
 const queuedRunsSchema = z.object({
-  workflow_runs: z.array(z.object({ id: z.number() })),
+  workflow_runs: z.array(z.object({ id: z.number(), created_at: z.string() })),
 });
 
 const jobSchema = z.object({
@@ -204,6 +206,7 @@ export function createGithubApp(input: {
               repo: repo.name,
               repoIsPublic: !repo.private,
               runId: run.id,
+              createdAt: Date.parse(run.created_at),
             });
           }
         }
