@@ -201,5 +201,21 @@ export function decideAdopt(input: { queued: QueuedMatch[]; supply: VmSupply[] }
     const needVm = group.jobs.filter((job) => !group.availableJobIds.has(job.id));
     for (const job of needVm.slice(0, deficit)) toStart.push(job.id);
   }
-  return toStart;
+  // Keep the caller's oldest-first order across groups, so a cap on free slots starts the oldest.
+  const position = new Map(input.queued.map((job, index) => [job.id, index]));
+  return toStart.sort((a, b) => (position.get(a) ?? 0) - (position.get(b) ?? 0));
+}
+
+/**
+ * Adoption within the free VM slots (`maxVms` minus the live VMs). Starts the oldest uncovered
+ * jobs that fit; `waiting` counts the uncovered jobs that must wait for a slot to free.
+ */
+export function planAdopt(input: {
+  queued: QueuedMatch[];
+  supply: VmSupply[];
+  freeSlots: number;
+}): { start: number[]; waiting: number } {
+  const uncovered = decideAdopt({ queued: input.queued, supply: input.supply });
+  const start = uncovered.slice(0, Math.max(0, input.freeSlots));
+  return { start, waiting: uncovered.length - start.length };
 }

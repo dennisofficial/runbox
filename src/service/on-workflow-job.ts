@@ -342,7 +342,8 @@ export type CompletedEvent = {
 };
 
 export type CompletedResult =
-  | { kind: 'deleted'; vmName: string; minutes: number }
+  /** `atLimit`: the live VMs were at `maxVms` before this delete, so a deferred job may now fit. */
+  | { kind: 'deleted'; vmName: string; minutes: number; atLimit: boolean }
   | { kind: 'skipped'; reason: string };
 
 const minutesBetween = (startIso: string | null, endIso: string | null, now: number): number => {
@@ -365,10 +366,19 @@ export async function handleCompleted(
   if (runnerName === null || !runnerName.startsWith(RUNBOX_VM_PREFIX)) {
     return { kind: 'skipped', reason: 'no-runbox-runner' };
   }
-  const vms = ownedVms(await deps.agent37.listVms({ prefix: runnerName }), deps.settings.appId);
+  const vms = ownedVms(
+    await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
+    deps.settings.appId,
+  );
   const vm = vms.find((candidate) => candidate.name === runnerName);
+  const live = vms.filter((candidate) => candidate.status !== 'stopped').length;
   if (vm !== undefined) {
     await deps.agent37.deleteVm(vm.id);
   }
-  return { kind: 'deleted', vmName: runnerName, minutes };
+  return {
+    kind: 'deleted',
+    vmName: runnerName,
+    minutes,
+    atLimit: vm !== undefined && live >= deps.settings.maxVms,
+  };
 }

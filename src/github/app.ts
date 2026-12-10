@@ -1,5 +1,6 @@
 import { App } from '@octokit/app';
 import { Webhooks } from '@octokit/webhooks';
+import pMap from 'p-map';
 import { z } from 'zod';
 import { isForkRun as forkRun } from '../core/decide';
 import { parseRunsOn } from '../core/label';
@@ -158,6 +159,8 @@ const runSchema = z.object({
 const QUEUED_RUN_PAGE = 20;
 /** A still-queued job whose run already moved on is invisible to a status=queued query. */
 const QUEUED_RUN_STATUSES = ['queued', 'in_progress'] as const;
+/** Job lists fetched at once per repo; one CI burst has several active runs. */
+const RUN_JOBS_CONCURRENCY = 8;
 
 /** The slice of an Octokit instance these queries use, so tests can inject a fake one. */
 export type GithubRequester = {
@@ -205,25 +208,29 @@ export async function fetchQueuedJobs(octokit: GithubRequester): Promise<GithubJ
         runs.set(run.id, run.created_at);
       }
     }
-    for (const [runId, createdAt] of runs) {
-      const jobsResponse = await octokit.request(
-        'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
-        { owner, repo: repo.name, run_id: runId, per_page: 100 },
-      );
-      for (const job of jobsSchema.parse(jobsResponse.data).jobs) {
-        if (job.status !== 'queued') continue;
-        if (parseRunsOn(job.labels) === null) continue;
-        queued.push({
-          id: job.id,
-          labels: job.labels,
-          owner,
-          repo: repo.name,
-          repoIsPublic: !repo.private,
-          runId,
-          createdAt: Date.parse(createdAt),
-        });
-      }
-    }
+    const runJobs = await pMap(
+      runs,
+      async ([runId, createdAt]) => {
+        const jobsResponse = await octokit.request(
+          'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
+          { owner, repo: repo.name, run_id: runId, per_page: 100 },
+        );
+        return jobsSchema
+          .parse(jobsResponse.data)
+          .jobs.filter((job) => job.status === 'queued' && parseRunsOn(job.labels) !== null)
+          .map((job) => ({
+            id: job.id,
+            labels: job.labels,
+            owner,
+            repo: repo.name,
+            repoIsPublic: !repo.private,
+            runId,
+            createdAt: Date.parse(createdAt),
+          }));
+      },
+      { concurrency: RUN_JOBS_CONCURRENCY },
+    );
+    queued.push(...runJobs.flat());
   }
   return queued;
 }
