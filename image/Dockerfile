@@ -1,12 +1,16 @@
-# A GitHub Actions job image for a runbox VM, based on GitHub's official runner image
-# (ghcr.io/actions/actions-runner, from actions/runner images/Dockerfile). That base is Ubuntu
-# 24.04 (noble) and already carries: the GitHub runner in /home/runner, git, jq, unzip, curl,
-# sudo, the static Docker binaries (docker, dockerd, buildx), and a `runner` user (uid 1001).
-# This file adds the ubuntu-24.04 toolset, the Docker Compose plugin, git-lfs, gh, Node.js, Python
-# 3 with pip and venv, the Google Cloud CLI and kubectl, and the runbox entrypoint/shim. Node 22 and
-# Python 3 are preinstalled because a job runs them before any setup action (and GitHub's
-# ubuntu-24.04 image ships them). Other language toolchains (Java, .NET, Ruby) still come from setup
-# actions. The digest is pinned so an upstream tag change cannot alter a build.
+# A GitHub Actions job image for a runbox VM. It starts from GitHub's official runner image
+# (ghcr.io/actions/actions-runner) which is Ubuntu 24.04 (noble) and already carries the GitHub
+# runner in /home/runner, git, jq, unzip, curl, sudo, the static Docker binaries (docker, dockerd,
+# buildx) and a `runner` user (uid 1001). On top of that it runs GitHub's own actions/runner-images
+# install scripts at a pinned tag (image/github-toolset.sh), so a runbox VM has the same toolset as
+# GitHub's `ubuntu-24.04` (`ubuntu-latest`) runner instead of a hand-picked list of tools.
+#
+# What is left out on purpose (Agent37 caps a template image at about 15 GB, and no Linux job here
+# uses these): Android SDK, .NET, extra Java versions, Swift, Haskell, Julia, Kotlin, Rust, Go,
+# browsers and drivers, PowerShell modules, extra Ruby versions, MS SQL, Azure DevOps/Bicep/azcopy,
+# and the VM/systemd-only configure scripts. The skipped scripts are listed in the PR body.
+#
+# The digest is pinned so an upstream tag change cannot alter a build.
 FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
 
 # The base image ends with USER runner. The runbox entrypoint starts dockerd and the runner as
@@ -14,84 +18,39 @@ FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e5092
 USER root
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    GIT_TERMINAL_PROMPT=0
+    GIT_TERMINAL_PROMPT=0 \
+    ImageOS=ubuntu24 \
+    ImageVersion=20261129.29
 
-# The three package lists from actions/runner-images images/ubuntu/toolsets/toolset-2404.json
-# (apt.vital_packages, apt.common_packages, apt.cmd_packages), plus git-lfs, ca-certificates,
-# gnupg, procps and zstd (actions/cache uses it instead of gzip when present). Every name resolves
-# on 24.04; the base already satisfies a few, which apt leaves alone. Language toolchains are not
-# here on purpose.
+# Prerequisites for the install scripts themselves (git to clone runner-images, jq for the toolset
+# reader, lsb-release for OS detection, software-properties-common for add-apt-repository, sudo
+# because the scripts call it), plus the kernel/network tooling whose absence broke Docker networks:
+# `kmod` provides modprobe, and iptables/nftables are the frontends dockerd needs for bridge NAT.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bzip2 curl g++ gcc make jq tar unzip wget \
-      autoconf automake dbus dnsutils dpkg dpkg-dev fakeroot fonts-noto-color-emoji gnupg2 \
-      iproute2 iputils-ping libyaml-dev libtool libssl-dev libicu-dev libsqlite3-dev locales \
-      mercurial openssh-client p7zip-rar pkg-config python-is-python3 rpm texinfo tk tree tzdata \
-      upx xvfb xz-utils zstd zsync \
-      acl aria2 binutils bison brotli libnss3-tools coreutils file findutils flex ftp haveged \
-      lz4 m4 mediainfo netcat-openbsd net-tools p7zip-full parallel patchelf pigz pollinate rsync \
-      shellcheck sphinxsearch sqlite3 ssh sshpass sudo systemd-coredump swig telnet time zip \
-      git git-lfs ca-certificates gnupg procps kmod iptables \
+      ca-certificates curl git jq lsb-release wget unzip bzip2 tar \
+      gnupg sudo software-properties-common apt-transport-https \
+      kmod iptables nftables \
   && rm -rf /var/lib/apt/lists/*
 
-# The Docker Compose plugin, beside the buildx plugin the base already ships. The base has no
-# `docker compose`. Placed in the CLI-plugins directory the static docker CLI searches.
-ARG COMPOSE_VERSION=5.8.1
-RUN mkdir -p /usr/local/lib/docker/cli-plugins \
-  && curl -fsSL --retry 3 -o /usr/local/lib/docker/cli-plugins/docker-compose \
-      "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-x86_64" \
-  && chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose \
-  && /usr/bin/docker compose version
+# actions/runner-images at the pinned ubuntu24 release. The scripts are used unmodified: helpers and
+# installers are copied to the folders the Packer template uses, and the toolset is the same JSON.
+ARG RUNNER_IMAGES_TAG=ubuntu24/20261129.29
+RUN git clone --depth 1 --branch "${RUNNER_IMAGES_TAG}" \
+      https://github.com/actions/runner-images.git /tmp/runner-images \
+  && mkdir -p /imagegeneration/helpers /imagegeneration/installers \
+  && cp -a /tmp/runner-images/images/ubuntu/scripts/helpers/. /imagegeneration/helpers/ \
+  && cp -a /tmp/runner-images/images/ubuntu/scripts/build/. /imagegeneration/installers/ \
+  && cp /tmp/runner-images/images/ubuntu/toolsets/toolset-2404.json /imagegeneration/installers/toolset.json
 
-# gh CLI from GitHub's apt repo.
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-      -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-  && chmod a+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
-  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-      > /etc/apt/sources.list.d/github-cli.list \
-  && apt-get update \
-  && apt-get install -y --no-install-recommends gh \
-  && rm -rf /var/lib/apt/lists/* \
-  && gh --version
+COPY github-toolset.sh /tmp/github-toolset.sh
+RUN bash /tmp/github-toolset.sh \
+  && rm -rf /tmp/github-toolset.sh /tmp/runner-images /imagegeneration /var/lib/apt/lists/*
 
-# Node.js 22 LTS system-wide. GitHub's ubuntu-24.04 image defaults to Node 22 (runner-images
-# toolset-2404), and a job can run `node`, `npm` or `npx` before any setup action does. NodeSource
-# tracks the latest 22.x, which is what that default image does.
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-  && apt-get install -y --no-install-recommends nodejs \
-  && rm -rf /var/lib/apt/lists/* \
-  && node --version \
-  && npm --version
-
-# Python 3 with pip and venv. The base ships python3 but neither pip nor ensurepip, and every job
-# that touches Python assumes `python3 -m pip` and `python3 -m venv` work.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-venv \
-  && rm -rf /var/lib/apt/lists/* \
-  && python3 -m pip --version \
-  && python3 -m venv /tmp/venv-check \
-  && rm -rf /tmp/venv-check
-
-# Google Cloud CLI (gcloud, gsutil) and the GKE auth plugin the get-gke-credentials action needs to
-# write a kubeconfig. The deploy and infra jobs run `gcloud` directly; no setup action installs it.
-RUN curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
-      | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg \
-  && echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
-      > /etc/apt/sources.list.d/google-cloud-sdk.list \
-  && apt-get update \
-  && apt-get install -y --no-install-recommends \
-      google-cloud-cli google-cloud-cli-gke-gcloud-auth-plugin \
-  && rm -rf /var/lib/apt/lists/* \
-  && gcloud --version
-
-# kubectl from the official Kubernetes apt repo, at the current stable minor as GitHub's image does.
-RUN minor="$(curl -fsSL --retry 3 https://dl.k8s.io/release/stable.txt | cut -d. -f1,2)" \
-  && curl -fsSL --retry 3 "https://pkgs.k8s.io/core:/stable:/${minor}/deb/Release.key" \
-      | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg \
-  && echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${minor}/deb/ /" \
-      > /etc/apt/sources.list.d/kubernetes.list \
-  && apt-get update \
-  && apt-get install -y --no-install-recommends kubectl \
-  && rm -rf /var/lib/apt/lists/* \
-  && kubectl version --client
+# Environment variables GitHub's ubuntu-24.04 image sets for the runner and setup-* actions. The
+# toolcache path is where setup-node/setup-python/setup-go expect pre-installed versions.
+ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
+    AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
+RUN mkdir -p /opt/hostedtoolcache && chmod 777 /opt/hostedtoolcache
 
 # Lazy docker-in-docker: /usr/local/bin/docker shadows the base's static /usr/bin/docker and
 # starts the baked dockerd through sudo on first use. Agent37 gives the VM no systemd, so the

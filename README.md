@@ -61,7 +61,7 @@ Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the Git
 
 ## Runner image and template
 
-VMs boot from an Agent37 template built from `image/`. The image carries the apt command-line tools an `ubuntu-24.04` job expects, Node.js 22 and Python 3 with pip and venv, the Google Cloud CLI and kubectl, Docker (Engine, Compose, buildx), git, git-lfs, gh, and the GitHub runner pre-installed at `/home/runner`. A `runner` user has passwordless sudo and the docker group. Other language toolchains (Java, .NET, Ruby) are not baked in; jobs install them with setup actions.
+VMs boot from an Agent37 template built from `image/`. The image starts from GitHub's official runner image and runs GitHub's own `actions/runner-images` install scripts at a pinned `ubuntu24` release (`image/github-toolset.sh`), so a job sees the same toolset as GitHub's `ubuntu-24.04` runner: the toolset apt packages, Node.js 22, Python 3 with pip and pipx, the Google Cloud CLI, AWS CLI, Azure CLI, kubectl, helm, kustomize, yq, zstd, Docker (Engine, Compose, buildx), git, git-lfs, gh, and the GitHub runner at `/home/runner`. Large SDKs no Linux job here uses (Android, .NET, Swift, browsers, extra Java/Ruby/Rust versions) are left out so the image fits the Agent37 template limit. A `runner` user has passwordless sudo and the docker group. `kmod`, `iptables` and `nftables` are installed so the entrypoint can load the bridge/netfilter modules and dockerd can build Docker networks for `services:` containers.
 
 `.github/workflows/image.yml` builds `image/` and pushes `ghcr.io/dennisofficial/runbox-runner` (`sha-<short>` and `latest`) on a push to `main` that touches `image/**`, or on `workflow_dispatch`. The workflow needs no Agent37 key.
 
