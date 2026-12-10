@@ -6,4 +6,4 @@
  * Bump the digest after .github/workflows/image.yml publishes a new image.
  */
 export const RUNNER_IMAGE =
-  'ghcr.io/dennisofficial/runbox-runner@sha256:f890674669b0ca2a9c8422224db3d02611dc8d8706f68ea82001162771eb1299';
+  'ghcr.io/dennisofficial/runbox-runner@sha256:99f85eb74bc4dbc0b1a595d16f02388cc3e3eac96a791e1ab8a7600ef3af7ad2';
