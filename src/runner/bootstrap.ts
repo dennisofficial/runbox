@@ -16,18 +16,6 @@ RUNNER_HOME="/opt/runbox-runner"
 LOG="/var/log/runbox-runner.log"
 HOOK_DIR="/opt/runbox-hooks"
 
-wait_for_docker() {
-  for _ in $(seq 1 90); do
-    if [ -S /var/run/docker.sock ] && docker info >/dev/null 2>&1; then
-      docker info --format 'docker {{.ServerVersion}}'
-      return 0
-    fi
-    sleep 1
-  done
-  echo "runbox: dockerd did not become ready" >&2
-  return 1
-}
-
 choose_runner() {
   if [ -x "$PREBUILT_RUNNER/run.sh" ] && [ -x "$PREBUILT_RUNNER/config.sh" ]; then
     RUNNER_HOME="$PREBUILT_RUNNER"
@@ -180,7 +168,9 @@ RUNBOX_COMPLETED
   chmod 700 "$HOOK_DIR"/usage-*.sh 2>/dev/null || true
 }
 
-wait_for_docker
+# Start the runner first. The image entrypoint starts dockerd at boot and the docker shim blocks
+# until the daemon answers, so docker readiness never holds the runner back. A job that needs
+# docker calls it and waits there instead.
 choose_runner
 setup_usage_hooks
 
@@ -218,7 +208,9 @@ export ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOOK_DIR/usage-started.sh"
 export ACTIONS_RUNNER_HOOK_JOB_COMPLETED="$HOOK_DIR/usage-completed.sh"
 
 setsid nohup ./run.sh --jitconfig "$(cat "$RUNNER_HOME/.jitconfig")" >>"$LOG" 2>&1 &
-sleep 5
-shred -u "$RUNNER_HOME/.jitconfig" 2>/dev/null || rm -f "$RUNNER_HOME/.jitconfig"
+# The runner has the JIT config in its arguments already; shred the on-disk copy once it is up. That
+# wait runs detached in the background, so it stays off the path that starts the runner.
+setsid sh -c 'sleep 5; shred -u "$0" 2>/dev/null || rm -f "$0"' "$RUNNER_HOME/.jitconfig" \\
+  >/dev/null 2>&1 &
 echo "RUNBOX_RUNNER_STARTED log=\${LOG}"
 `;

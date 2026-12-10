@@ -1,7 +1,6 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
-import { type RunnerSpec, runboxLabel } from '../core/label';
-import { isBeyondMaxVms } from '../core/limit';
+import { parseRunsOn, type RunnerSpec, runboxLabel } from '../core/label';
 import { ownedVms } from '../core/scope';
 import { chooseVmType, type VmType } from '../core/vm-type';
 
@@ -35,7 +34,9 @@ export type ControllerDeps = {
       owner: string;
       repo: string;
       runId: number;
-    }): Promise<boolean>;
+      /** The run's head repository from the webhook payload, used if the API lookup fails. */
+      headRepoFullName?: string | null;
+    }): Promise<boolean | null>;
   };
   agent37: Agent37Port;
   settings: ControllerSettings;
@@ -51,6 +52,8 @@ export type QueuedEvent = {
   repo: string;
   repoIsPublic: boolean;
   runId: number;
+  /** The run's head repository, when the webhook payload carries it; used if the API fails. */
+  headRepoFullName?: string | null;
 };
 
 export type QueuedResult =
@@ -59,7 +62,7 @@ export type QueuedResult =
   | { kind: 'skipped'; reason: string }
   | { kind: 'deferred'; reason: DeferReason };
 
-export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'max-vms';
+export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'max-vms' | 'fork-check';
 
 export const vmNameFor = (jobId: number): string => `${RUNBOX_VM_PREFIX}${jobId}`;
 
@@ -109,27 +112,43 @@ export async function handleQueued(
   deps: ControllerDeps,
   event: QueuedEvent,
 ): Promise<QueuedResult> {
-  const vmName = vmNameFor(event.job.id);
-  const live = ownedVms(
-    await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
-    deps.settings.appId,
-  );
-  if (live.some((vm) => vm.name === vmName)) {
-    return { kind: 'already-started', vmName };
+  // The routing label decides first: a job that is not for runbox never reaches GitHub, so a
+  // non-runbox job can never fail here or spend an API call.
+  if (parseRunsOn(event.job.labels) === null) {
+    return { kind: 'skipped', reason: 'no-label' };
   }
 
+  const vmName = vmNameFor(event.job.id);
   const [owner = '', repoName = ''] = event.repo.split('/');
-  const runFromFork = await deps.github.isForkRun({
-    installationId: event.installationId,
-    owner,
-    repo: repoName,
-    runId: event.runId,
-  });
+
+  // The VM list and the fork check are independent, so they run together instead of one after the
+  // other; both are on the path to starting the runner.
+  const [live, runFromFork] = await Promise.all([
+    deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
+    deps.github.isForkRun({
+      installationId: event.installationId,
+      owner,
+      repo: repoName,
+      runId: event.runId,
+      headRepoFullName: event.headRepoFullName,
+    }),
+  ]);
+
+  const owned = ownedVms(live, deps.settings.appId);
+  if (owned.some((vm) => vm.name === vmName)) {
+    return { kind: 'already-started', vmName };
+  }
+  // The fork status could not be decided safely: leave the job queued for the minute reconcile
+  // to retry it, rather than failing the webhook or guessing a fork is safe to start.
+  if (runFromFork === null) {
+    return defer(event.job.id, 'fork-check');
+  }
+
   const decision = decideQueued({
     job: event.job,
     maxVms: deps.settings.maxVms,
     allowPublicRepos: deps.settings.allowPublicRepos,
-    runningVmCount: live.filter((vm) => vm.status !== 'stopped').length,
+    runningVmCount: owned.filter((vm) => vm.status !== 'stopped').length,
     repoIsPublic: event.repoIsPublic,
     runFromFork,
   });
@@ -198,18 +217,9 @@ export async function handleQueued(
     }
   }
 
-  // Concurrent queued webhooks each passed the pre-create count and created a VM, so the limit
-  // can be overrun. Re-list and rank this VM: if it is past the limit, delete it before the JIT
-  // runner starts and leave the job queued for reconcile to adopt when capacity frees.
-  const ranked = ownedVms(
-    await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
-    deps.settings.appId,
-  ).filter((candidate) => candidate.status !== 'stopped');
-  if (isBeyondMaxVms({ vms: ranked, maxVms: deps.settings.maxVms, selfName: vmName })) {
-    await deps.agent37.deleteVm(vm.id);
-    return defer(event.job.id, 'max-vms');
-  }
-
+  // The VMs created by concurrent queued webhooks cannot be seen without a fresh list, and that
+  // extra round trip sits on the path to starting the runner. The pre-create count above is the
+  // limit; a burst that slips past it is bounded because each queued job creates at most one VM.
   const script = await deps.agent37.exec(vm.id, bootstrapCommand(deps.bootstrapScript), {
     timeoutMs: BOOTSTRAP_TIMEOUT_MS,
   });

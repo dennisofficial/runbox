@@ -15,6 +15,20 @@ describe('bootstrap script', () => {
     expect(BOOTSTRAP_SCRIPT).toContain('2.338.2');
   });
 
+  test('starts the runner without blocking on docker readiness', () => {
+    expect(BOOTSTRAP_SCRIPT).not.toContain('wait_for_docker');
+    expect(BOOTSTRAP_SCRIPT).toContain('./run.sh --jitconfig');
+  });
+
+  test('shreds the JIT config in the background after the runner starts', () => {
+    const runIndex = BOOTSTRAP_SCRIPT.indexOf('./run.sh --jitconfig');
+    const shredIndex = BOOTSTRAP_SCRIPT.indexOf('shred -u');
+    expect(runIndex).toBeGreaterThan(-1);
+    expect(shredIndex).toBeGreaterThan(runIndex);
+    // The wait and shred run detached, so the exec that starts the runner returns at once.
+    expect(BOOTSTRAP_SCRIPT).toContain("setsid sh -c 'sleep 5; shred");
+  });
+
   test('uses the official runner image path /home/runner', () => {
     expect(BOOTSTRAP_SCRIPT).toContain('PREBUILT_RUNNER="/home/runner"');
   });

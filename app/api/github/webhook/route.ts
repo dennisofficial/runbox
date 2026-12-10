@@ -22,6 +22,7 @@ const payloadSchema = z.object({
     runner_name: z.string().nullish(),
     started_at: z.string().nullable().optional(),
     completed_at: z.string().nullable().optional(),
+    head_repository: z.object({ full_name: z.string() }).nullish(),
   }),
 });
 
@@ -60,6 +61,7 @@ export async function POST(request: Request): Promise<Response> {
       repo,
       repoIsPublic: !payload.repository.private,
       runId: payload.workflow_job.run_id,
+      headRepoFullName: payload.workflow_job.head_repository?.full_name ?? null,
     });
     return Response.json(result);
   }
