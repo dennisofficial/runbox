@@ -10,6 +10,7 @@ import {
   type VmSupply,
 } from '../core/decide';
 import { parseRunsOn, runboxLabel } from '../core/label';
+import { ownedVms } from '../core/scope';
 import type { GithubJob } from '../github/app';
 import { type ControllerSettings, type QueuedResult, RUNBOX_VM_PREFIX } from './on-workflow-job';
 
@@ -54,7 +55,10 @@ export function createReconcile(deps: ReconcileDeps) {
     const installations = await deps.github.listInstallations();
     summary.installations = installations.length;
 
-    const vms = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
+    const vms = ownedVms(
+      await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
+      deps.settings.appId,
+    );
     const runnersByRepo = await listRunnersByRepo(deps, vms, summary);
     const reaped = await reapVms(deps, vms, runnersByRepo, now, summary);
     const liveVms = vms.filter((vm) => !reaped.has(vm.id));

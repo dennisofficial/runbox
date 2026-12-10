@@ -56,6 +56,7 @@ const setup = (
   const settings: ControllerSettings = {
     maxVms: 10,
     allowPublicRepos: false,
+    appId: 123,
     ...options.settings,
   };
   const ensureCalls: string[] = [];
@@ -112,6 +113,7 @@ describe('handleQueued', () => {
       repo: 'acme/widgets',
       installation_id: '7',
       label: 'runbox',
+      app_id: '123',
     });
   });
 
@@ -246,6 +248,19 @@ describe('handleQueued', () => {
     expect((await handleQueued(deps, queuedEvent)).kind).toBe('started');
   });
 
+  test("does not count another deployment's VM toward the max-vms limit", async () => {
+    const agent37 = fakeAgent37();
+    await agent37.createVm({
+      name: 'runbox-999',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+      env: {},
+      metadata: { app_id: '456' },
+      idempotencyKey: 'runbox-999',
+    });
+    const { deps } = setup({ agent37, settings: { maxVms: 1 } });
+    expect((await handleQueued(deps, queuedEvent)).kind).toBe('started');
+  });
+
   test('passes the job labels to the JIT config so GitHub routes the job', async () => {
     const { jitCalls, deps } = setup();
     await handleQueued(deps, queuedEvent);
@@ -317,5 +332,24 @@ describe('handleCompleted', () => {
       job: { startedAt: null, completedAt: null },
     });
     expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0 });
+  });
+
+  test("does not delete another deployment's VM", async () => {
+    const agent37 = fakeAgent37();
+    await agent37.createVm({
+      name: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+      env: {},
+      metadata: { app_id: '456' },
+      idempotencyKey: 'runbox-42',
+    });
+    const { deps } = setup({ agent37 });
+    await handleCompleted(deps, {
+      runnerName: 'runbox-42',
+      job: { startedAt: null, completedAt: null },
+    });
+    expect((await agent37.listVms({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual([
+      'runbox-42',
+    ]);
   });
 });

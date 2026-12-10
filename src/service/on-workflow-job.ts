@@ -1,6 +1,7 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
 import { type RunnerSpec, runboxLabel } from '../core/label';
+import { ownedVms } from '../core/scope';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
 
@@ -10,6 +11,8 @@ export const RUNBOX_VM_PREFIX = 'runbox-';
 export type ControllerSettings = {
   maxVms: number;
   allowPublicRepos: boolean;
+  /** This deployment's GitHub App id. VMs are scoped by it on one shared Agent37 account. */
+  appId: number;
 };
 
 export type ControllerDeps = {
@@ -70,18 +73,21 @@ const capacityReason = (error: Agent37Error): DeferReason | null => {
 /**
  * Metadata ties the VM to its trigger job and to the repo whose runner list reconcile reads it
  * back from. `label` is the runbox routing token, so adoption can count VMs per repo and label.
+ * `app_id` scopes the VM to this deployment when two deployments share one Agent37 account.
  */
 const metadataFor = (
   jobId: number,
   repo: string,
   installationId: number,
   label: string,
+  appId: number,
 ): Record<string, string> => ({
   runbox: '1',
   job_id: String(jobId),
   repo,
   installation_id: String(installationId),
   label,
+  app_id: String(appId),
 });
 
 export async function handleQueued(
@@ -89,7 +95,10 @@ export async function handleQueued(
   event: QueuedEvent,
 ): Promise<QueuedResult> {
   const vmName = vmNameFor(event.job.id);
-  const live = await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX });
+  const live = ownedVms(
+    await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
+    deps.settings.appId,
+  );
   if (live.some((vm) => vm.name === vmName)) {
     return { kind: 'already-started', vmName };
   }
@@ -129,7 +138,13 @@ export async function handleQueued(
       name: vmName,
       spec,
       env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
-      metadata: metadataFor(event.job.id, event.repo, event.installationId, label),
+      metadata: metadataFor(
+        event.job.id,
+        event.repo,
+        event.installationId,
+        label,
+        deps.settings.appId,
+      ),
       idempotencyKey: vmName,
     });
 
@@ -203,7 +218,7 @@ export async function handleCompleted(
   if (runnerName === null || !runnerName.startsWith(RUNBOX_VM_PREFIX)) {
     return { kind: 'skipped', reason: 'no-runbox-runner' };
   }
-  const vms = await deps.agent37.listVms({ prefix: runnerName });
+  const vms = ownedVms(await deps.agent37.listVms({ prefix: runnerName }), deps.settings.appId);
   const vm = vms.find((candidate) => candidate.name === runnerName);
   if (vm !== undefined) {
     await deps.agent37.deleteVm(vm.id);

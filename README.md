@@ -8,6 +8,13 @@ One runbox deployment serves one company. A company deploys its own copy in its 
 
 There is no database, no Redis, no dashboard and no auth. All settings are env. VM state lives in Agent37 instance metadata and job state comes from GitHub.
 
+## Several deployments on one Agent37 account
+
+Several runbox deployments can share one Agent37 account. Each deployment must set a different `GITHUB_APP_ID` and a different `RUNBOX_TEMPLATE`.
+
+- Every VM carries `app_id` in its Agent37 instance metadata. A deployment counts, reaps, adopts and deletes only the VMs whose `app_id` equals its own `GITHUB_APP_ID`. A VM without `app_id`, or with another id, belongs to another deployment and is left alone.
+- Each deployment syncs its own template, so each uses its own `RUNBOX_TEMPLATE` name.
+
 ## How it works
 
 ```mermaid
@@ -22,7 +29,7 @@ flowchart LR
   CRON["cron every minute"] --> REC["reconcile: reap VMs, adopt lost queued jobs"]
 ```
 
-- A VM is capacity, not a job. Each matching `queued` job creates one VM named `runbox-<github job id>`, but GitHub gives a queued job to any idle runner with the same labels, so that VM may run another job. The runner name equals the VM name. Instance metadata holds `{ runbox, job_id, repo, installation_id, label }`; `job_id` is only the job that triggered the VM.
+- A VM is capacity, not a job. Each matching `queued` job creates one VM named `runbox-<github job id>`, but GitHub gives a queued job to any idle runner with the same labels, so that VM may run another job. The runner name equals the VM name. Instance metadata holds `{ runbox, job_id, repo, installation_id, label, app_id }`; `job_id` is only the job that triggered the VM and `app_id` scopes the VM to this deployment.
 - A second `queued` event for the same job id does not create a second VM: the name lookup and the `Idempotency-Key: runbox-<job id>` header both guard it. A duplicate-create conflict counts as already started.
 - When Agent37 answers `instance_limit_reached` (account memory quota) or `no_capacity`, or `RUNBOX_MAX_VMS` is reached, the job is deferred: it stays queued on GitHub and reconcile starts it, oldest first, when capacity frees.
 - A `completed` event deletes the VM named by `workflow_job.runner_name` (the VM that ran the job); a delete `404` (already gone) is a success. A job cancelled before it got a runner deletes nothing.
@@ -115,19 +122,20 @@ bun run smoke     # live Agent37 check; needs AGENT37_API_KEY and RUNBOX_TEMPLAT
 
 ## Layout
 
-| Path                             | Contents                                                |
-| -------------------------------- | ------------------------------------------------------- |
-| `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure            |
-| `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                      |
-| `src/agent37/client.ts`          | Agent37 control-plane client                            |
-| `src/github/app.ts`              | webhook verify, installation tokens, JIT, runners       |
-| `src/register/manifest.ts`       | App manifest and register env, pure                     |
-| `scripts/register-app.ts`        | one-shot GitHub App manifest flow server                |
-| `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy)   |
-| `image/`                         | Dockerfile, entrypoint and docker shim for the VM image |
-| `src/runner/image.ts`            | the pinned runner image digest (`RUNNER_IMAGE`)         |
-| `src/core/template.ts`           | `decideTemplate`, pure                                  |
-| `scripts/ensure-template.ts`     | sync the Agent37 template to the pinned image           |
-| `src/service/on-workflow-job.ts` | queued / completed orchestration                        |
-| `src/service/reconcile.ts`       | cron orchestration                                      |
-| `app/api/**`                     | webhook and cron routes                                 |
+| Path                             | Contents                                                 |
+| -------------------------------- | -------------------------------------------------------- |
+| `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure             |
+| `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                       |
+| `src/core/scope.ts`              | `ownedVms`: keep this deployment's VMs by `app_id`, pure |
+| `src/agent37/client.ts`          | Agent37 control-plane client                             |
+| `src/github/app.ts`              | webhook verify, installation tokens, JIT, runners        |
+| `src/register/manifest.ts`       | App manifest and register env, pure                      |
+| `scripts/register-app.ts`        | one-shot GitHub App manifest flow server                 |
+| `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy)    |
+| `image/`                         | Dockerfile, entrypoint and docker shim for the VM image  |
+| `src/runner/image.ts`            | the pinned runner image digest (`RUNNER_IMAGE`)          |
+| `src/core/template.ts`           | `decideTemplate`, pure                                   |
+| `scripts/ensure-template.ts`     | sync the Agent37 template to the pinned image            |
+| `src/service/on-workflow-job.ts` | queued / completed orchestration                         |
+| `src/service/reconcile.ts`       | cron orchestration                                       |
+| `app/api/**`                     | webhook and cron routes                                  |

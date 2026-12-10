@@ -68,7 +68,7 @@ const setup = (options: {
       },
     },
     agent37,
-    settings: { maxVms: 10, allowPublicRepos: false },
+    settings: { maxVms: 10, allowPublicRepos: false, appId: 123 },
     async startQueued(_installationId, job) {
       started.push(job.id);
       return { kind: 'started', vmName: `runbox-${job.id}`, spec: { cpu: 4, mem: 8, disk: 30 } };
@@ -88,6 +88,7 @@ const vm = (overrides: Partial<Agent37Vm> = {}): Agent37Vm => ({
     repo: 'acme/widgets',
     installation_id: '7',
     label: 'runbox',
+    app_id: '123',
   },
   ...overrides,
 });
@@ -214,6 +215,7 @@ describe('reconcile adopt', () => {
             repo: 'acme/widgets',
             installation_id: '7',
             label: 'runbox',
+            app_id: '123',
           },
         }),
       ],
@@ -255,5 +257,42 @@ describe('reconcile adopt', () => {
     });
     await createReconcile(deps)(NOW);
     expect(started).toEqual([58, 59, 60]);
+  });
+});
+
+describe('reconcile scoping', () => {
+  test("does not reap another deployment's VM", async () => {
+    const { agent37, deps } = setup({
+      vms: [vm({ createdAt: NOW - 7 * 60 * MINUTE, metadata: { app_id: '456' } })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(agent37.deleted).toEqual([]);
+    expect(summary.deleted).toEqual([]);
+  });
+
+  test("does not count another deployment's VM as supply", async () => {
+    const { started, deps } = setup({
+      vms: [
+        vm({
+          id: 'vm-90',
+          name: 'runbox-90',
+          metadata: {
+            runbox: '1',
+            job_id: '90',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '456',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: false }] },
+      queued: [queuedJob({ id: 55 })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([55]);
+    expect(summary.started).toBe(1);
   });
 });
