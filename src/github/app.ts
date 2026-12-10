@@ -1,7 +1,7 @@
 import { App } from '@octokit/app';
 import { Webhooks } from '@octokit/webhooks';
 import { z } from 'zod';
-import { isForkRun as forkRun, type JobLifecycle } from '../core/decide';
+import { isForkRun as forkRun } from '../core/decide';
 
 /** GitHub side: webhook signature check, installation tokens, JIT runner config, queued jobs. */
 
@@ -12,6 +12,12 @@ export type GithubJob = {
   repo: string;
   repoIsPublic: boolean;
   runId: number;
+};
+
+export type GithubRunner = {
+  id: number;
+  name: string;
+  busy: boolean;
 };
 
 export type GithubPort = {
@@ -33,12 +39,17 @@ export type GithubPort = {
     runId: number;
   }): Promise<boolean>;
   listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
-  getJobStatus(input: {
+  listRunners(input: {
     installationId: number;
     owner: string;
     repo: string;
-    jobId: number;
-  }): Promise<JobLifecycle>;
+  }): Promise<GithubRunner[]>;
+  deleteRunner(input: {
+    installationId: number;
+    owner: string;
+    repo: string;
+    runnerId: number;
+  }): Promise<void>;
   listInstallations(): Promise<number[]>;
   describeApp(): Promise<AppStatus>;
 };
@@ -90,8 +101,15 @@ const jobsSchema = z.object({
   jobs: z.array(jobSchema),
 });
 
-const jobDetailSchema = z.object({
-  status: z.string(),
+const runnersSchema = z.object({
+  total_count: z.number().optional(),
+  runners: z.array(
+    z.object({
+      id: z.number(),
+      name: z.string(),
+      busy: z.boolean(),
+    }),
+  ),
 });
 
 const installationsSchema = z.array(z.object({ id: z.number() }));
@@ -193,20 +211,35 @@ export function createGithubApp(input: {
       return queued;
     },
 
-    async getJobStatus({ installationId, owner, repo, jobId }) {
+    async listRunners({ installationId, owner, repo }) {
       const octokit = await octokitFor(installationId);
-      try {
-        const response = await octokit.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}', {
+      const runners: GithubRunner[] = [];
+      for (let page = 1; ; page += 1) {
+        const response = await octokit.request('GET /repos/{owner}/{repo}/actions/runners', {
           owner,
           repo,
-          job_id: jobId,
+          per_page: 100,
+          page,
         });
-        const status = jobDetailSchema.parse(response.data).status;
-        if (status === 'completed') return 'completed';
-        if (status === 'in_progress') return 'in_progress';
-        return 'queued';
+        const parsed = runnersSchema.parse(response.data);
+        for (const runner of parsed.runners) {
+          runners.push({ id: runner.id, name: runner.name, busy: runner.busy });
+        }
+        if (parsed.runners.length < 100) return runners;
+      }
+    },
+
+    async deleteRunner({ installationId, owner, repo, runnerId }) {
+      const octokit = await octokitFor(installationId);
+      try {
+        await octokit.request('DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}', {
+          owner,
+          repo,
+          runner_id: runnerId,
+        });
       } catch (error) {
-        if ((error as { status?: number }).status === 404) return 'missing';
+        // A runner already removed (ephemeral runner finished) is the success case.
+        if ((error as { status?: number }).status === 404) return;
         throw error;
       }
     },

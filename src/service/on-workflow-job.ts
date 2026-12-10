@@ -1,6 +1,6 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
-import type { RunnerSpec } from '../core/label';
+import { type RunnerSpec, runboxLabel } from '../core/label';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
 
@@ -51,16 +51,21 @@ export type QueuedResult =
 
 export const vmNameFor = (jobId: number): string => `${RUNBOX_VM_PREFIX}${jobId}`;
 
-/** Metadata lets reconcile read the job status back through the Agent37 list call. */
+/**
+ * Metadata ties the VM to its trigger job and to the repo whose runner list reconcile reads it
+ * back from. `label` is the runbox routing token, so adoption can count VMs per repo and label.
+ */
 const metadataFor = (
   jobId: number,
   repo: string,
   installationId: number,
+  label: string,
 ): Record<string, string> => ({
   runbox: '1',
   job_id: String(jobId),
   repo,
   installation_id: String(installationId),
+  label,
 });
 
 export async function handleQueued(
@@ -93,6 +98,7 @@ export async function handleQueued(
   }
 
   const spec = decision.spec;
+  const label = runboxLabel(event.job.labels) ?? 'runbox';
   const jit = await deps.github.generateJitConfig({
     installationId: event.installationId,
     owner,
@@ -106,7 +112,7 @@ export async function handleQueued(
       name: vmName,
       spec,
       env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
-      metadata: metadataFor(event.job.id, event.repo, event.installationId),
+      metadata: metadataFor(event.job.id, event.repo, event.installationId, label),
       idempotencyKey: vmName,
     });
 
@@ -144,7 +150,9 @@ export async function handleQueued(
 }
 
 export type CompletedEvent = {
-  job: { id: number; startedAt: string | null; completedAt: string | null };
+  /** `workflow_job.runner_name`: the VM that actually ran the job, not the one its id implies. */
+  runnerName: string | null;
+  job: { startedAt: string | null; completedAt: string | null };
 };
 
 export type CompletedResult =
@@ -158,16 +166,23 @@ const minutesBetween = (startIso: string | null, endIso: string | null, now: num
   return Math.max(1, Math.round((end - start) / 60_000));
 };
 
+/**
+ * Deletes the VM that ran the job, named by GitHub in `runner_name`. A job can land on a VM that
+ * another queued job created, so the job id is never the VM name here.
+ */
 export async function handleCompleted(
   deps: ControllerDeps,
   event: CompletedEvent,
 ): Promise<CompletedResult> {
-  const vmName = vmNameFor(event.job.id);
-  const vms = await deps.agent37.listVms({ prefix: vmName });
-  const vm = vms.find((candidate) => candidate.name === vmName);
+  const minutes = minutesBetween(event.job.startedAt, event.job.completedAt, deps.now());
+  const runnerName = event.runnerName;
+  if (runnerName === null || !runnerName.startsWith(RUNBOX_VM_PREFIX)) {
+    return { kind: 'skipped', reason: 'no-runbox-runner' };
+  }
+  const vms = await deps.agent37.listVms({ prefix: runnerName });
+  const vm = vms.find((candidate) => candidate.name === runnerName);
   if (vm !== undefined) {
     await deps.agent37.deleteVm(vm.id);
   }
-  const minutes = minutesBetween(event.job.startedAt, event.job.completedAt, deps.now());
-  return { kind: 'deleted', vmName, minutes };
+  return { kind: 'deleted', vmName: runnerName, minutes };
 }

@@ -19,6 +19,7 @@ const payloadSchema = z.object({
     run_id: z.number(),
     labels: z.array(z.string()),
     status: z.string(),
+    runner_name: z.string().nullish(),
     started_at: z.string().nullable().optional(),
     completed_at: z.string().nullable().optional(),
   }),
@@ -65,8 +66,8 @@ export async function POST(request: Request): Promise<Response> {
 
   if (payload.action === 'completed') {
     const result = await handleCompleted(controller.deps, {
+      runnerName: payload.workflow_job.runner_name ?? null,
       job: {
-        id: payload.workflow_job.id,
         startedAt: payload.workflow_job.started_at ?? null,
         completedAt: payload.workflow_job.completed_at ?? null,
       },

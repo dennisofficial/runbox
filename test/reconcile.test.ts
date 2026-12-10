@@ -1,9 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import type { Agent37Port, Agent37Vm } from '../src/agent37/client';
-import type { JobLifecycle } from '../src/core/decide';
+import type { GithubJob } from '../src/github/app';
 import { createReconcile, type ReconcileDeps } from '../src/service/reconcile';
 
 const NOW = 1_800_000_000_000;
+const MINUTE = 60_000;
+
+type Runner = { id: number; name: string; busy: boolean };
 
 const fakeAgent37 = (vms: Agent37Vm[]): Agent37Port & { deleted: string[] } => {
   const deleted: string[] = [];
@@ -36,24 +39,12 @@ const fakeAgent37 = (vms: Agent37Vm[]): Agent37Port & { deleted: string[] } => {
 const setup = (options: {
   installations?: number[];
   vms?: Agent37Vm[];
-  statuses?: Record<number, JobLifecycle>;
-  queued?: Array<{
-    id: number;
-    labels: string[];
-    owner: string;
-    repo: string;
-    repoIsPublic: boolean;
-    runId: number;
-  }>;
+  runners?: Record<string, Runner[] | 'error'>;
+  queued?: GithubJob[];
 }) => {
   const agent37 = fakeAgent37(options.vms ?? []);
-  const statuses = options.statuses ?? {};
-  const statusCalls: Array<{
-    installationId?: number;
-    owner: string;
-    repo: string;
-    jobId: number;
-  }> = [];
+  const deletedRunners: Array<{ repo: string; runnerId: number }> = [];
+  const runnerCalls: string[] = [];
   const started: number[] = [];
   const deps: ReconcileDeps = {
     github: {
@@ -63,11 +54,15 @@ const setup = (options: {
       async listQueuedJobs() {
         return options.queued ?? [];
       },
-      async getJobStatus({ installationId, owner, repo, jobId }) {
-        statusCalls.push(
-          options.installations ? { installationId, owner, repo, jobId } : { owner, repo, jobId },
-        );
-        return statuses[jobId] ?? 'queued';
+      async listRunners({ owner, repo }) {
+        const key = `${owner}/${repo}`;
+        runnerCalls.push(key);
+        const entry = options.runners?.[key];
+        if (entry === 'error') throw new Error('boom');
+        return entry ?? [];
+      },
+      async deleteRunner({ owner, repo, runnerId }) {
+        deletedRunners.push({ repo: `${owner}/${repo}`, runnerId });
       },
     },
     agent37,
@@ -77,72 +72,160 @@ const setup = (options: {
       return { kind: 'started', vmName: `runbox-${job.id}`, spec: { cpu: 4, mem: 8, disk: 30 } };
     },
   };
-  return { agent37, statusCalls, started, deps };
+  return { agent37, deletedRunners, runnerCalls, started, deps };
 };
 
 const vm = (overrides: Partial<Agent37Vm> = {}): Agent37Vm => ({
   id: 'vm-1',
   name: 'runbox-42',
   status: 'running',
-  createdAt: NOW - 60_000,
-  metadata: { runbox: '1', job_id: '42', repo: 'acme/widgets', installation_id: '7' },
+  createdAt: NOW - MINUTE,
+  metadata: {
+    runbox: '1',
+    job_id: '42',
+    repo: 'acme/widgets',
+    installation_id: '7',
+    label: 'runbox',
+  },
   ...overrides,
 });
 
-describe('reconcile', () => {
-  test('reads the job from Agent37 metadata and reaps a completed job', async () => {
-    const { agent37, statusCalls, deps } = setup({ vms: [vm()], statuses: { 42: 'completed' } });
+const queuedJob = (overrides: Partial<GithubJob> = {}): GithubJob => ({
+  id: 55,
+  labels: ['self-hosted', 'runbox'],
+  owner: 'acme',
+  repo: 'widgets',
+  repoIsPublic: false,
+  runId: 900,
+  ...overrides,
+});
+
+describe('reconcile reap', () => {
+  test('deletes the runner and the VM whose runner went idle past the grace window', async () => {
+    const { agent37, deletedRunners, deps } = setup({
+      vms: [vm({ createdAt: NOW - 16 * MINUTE })],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-42', busy: false }] },
+    });
     const summary = await createReconcile(deps)(NOW);
 
-    expect(statusCalls).toEqual([{ owner: 'acme', repo: 'widgets', jobId: 42 }]);
-    expect(summary.deleted).toEqual([{ vmName: 'runbox-42', reason: 'job-completed' }]);
+    expect(summary.deleted).toEqual([{ vmName: 'runbox-42', reason: 'idle' }]);
+    expect(deletedRunners).toEqual([{ repo: 'acme/widgets', runnerId: 11 }]);
     expect(agent37.deleted).toEqual(['vm-1']);
   });
 
-  test('checks each VM once, with the installation from its metadata', async () => {
-    const other = vm({
-      id: 'vm-2',
-      name: 'runbox-43',
-      metadata: { runbox: '1', job_id: '43', repo: 'globex/api', installation_id: '8' },
+  test('never reaps a VM whose runner is busy', async () => {
+    const { agent37, deps } = setup({
+      vms: [vm({ createdAt: NOW - 16 * MINUTE })],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-42', busy: true }] },
     });
-    const { statusCalls, deps } = setup({ installations: [7, 8], vms: [vm(), other] });
-    await createReconcile(deps)(NOW);
+    const summary = await createReconcile(deps)(NOW);
 
-    expect(statusCalls).toEqual([
-      { installationId: 7, owner: 'acme', repo: 'widgets', jobId: 42 },
-      { installationId: 8, owner: 'globex', repo: 'api', jobId: 43 },
-    ]);
+    expect(summary.deleted).toEqual([]);
+    expect(agent37.deleted).toEqual([]);
   });
 
-  test('reaps a still-queued VM past the runner grace window', async () => {
-    const old = vm({ createdAt: NOW - 11 * 60_000 });
-    const { deps } = setup({ vms: [old], statuses: { 42: 'queued' } });
+  test('reaps a VM with no runner after the grace window (lost webhook)', async () => {
+    const { agent37, deps } = setup({
+      vms: [vm({ createdAt: NOW - 11 * MINUTE })],
+      runners: { 'acme/widgets': [] },
+    });
     const summary = await createReconcile(deps)(NOW);
+
     expect(summary.deleted).toEqual([{ vmName: 'runbox-42', reason: 'no-runner' }]);
+    expect(agent37.deleted).toEqual(['vm-1']);
   });
 
-  test('keeps a young VM whose metadata is unusable', async () => {
-    const { deps, statusCalls } = setup({ vms: [vm({ metadata: {} })] });
+  test('keeps a young VM that has not registered its runner yet', async () => {
+    const { deps } = setup({ vms: [vm()], runners: { 'acme/widgets': [] } });
     const summary = await createReconcile(deps)(NOW);
-    expect(statusCalls).toEqual([]);
     expect(summary.deleted).toEqual([]);
   });
 
-  test('adopts queued jobs with no VM', async () => {
-    const { started, deps } = setup({
-      queued: [
-        {
-          id: 55,
-          labels: ['runbox'],
-          owner: 'acme',
-          repo: 'widgets',
-          repoIsPublic: false,
-          runId: 900,
-        },
-      ],
+  test('deletes a busy VM past the max lifetime, with its runner', async () => {
+    const { agent37, deletedRunners, deps } = setup({
+      vms: [vm({ createdAt: NOW - 6 * 60 * MINUTE - 1 })],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-42', busy: true }] },
     });
     const summary = await createReconcile(deps)(NOW);
-    expect(started).toEqual([55]);
-    expect(summary.started).toBe(1);
+
+    expect(summary.deleted).toEqual([{ vmName: 'runbox-42', reason: 'max-lifetime' }]);
+    expect(deletedRunners).toEqual([{ repo: 'acme/widgets', runnerId: 11 }]);
+    expect(agent37.deleted).toEqual(['vm-1']);
+  });
+
+  test('leaves VMs alone when the runner list cannot be read', async () => {
+    const { agent37, deps } = setup({
+      vms: [vm({ createdAt: NOW - 2 * MINUTE })],
+      runners: { 'acme/widgets': 'error' },
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(summary.deleted).toEqual([]);
+    expect(agent37.deleted).toEqual([]);
+    expect(summary.errors).toContain('runners acme/widgets: boom');
+  });
+
+  test('fetches each repo runner list once for many VMs', async () => {
+    const { runnerCalls, deps } = setup({
+      vms: [vm(), vm({ id: 'vm-2', name: 'runbox-43' })],
+      runners: { 'acme/widgets': [] },
+    });
+    await createReconcile(deps)(NOW);
+    expect(runnerCalls).toEqual(['acme/widgets']);
+  });
+});
+
+describe('reconcile adopt', () => {
+  test('starts every queued job when no VM exists', async () => {
+    const { started, deps } = setup({
+      queued: [queuedJob({ id: 55 }), queuedJob({ id: 56 })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([55, 56]);
+    expect(summary.started).toBe(2);
+  });
+
+  test('starts only the deficit below an idle VM', async () => {
+    const { started, deps } = setup({
+      vms: [
+        vm({
+          id: 'vm-90',
+          name: 'runbox-90',
+          metadata: {
+            runbox: '1',
+            job_id: '90',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: false }] },
+      queued: [queuedJob({ id: 55 }), queuedJob({ id: 56 }), queuedJob({ id: 57 })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([55, 56]);
+    expect(summary.started).toBe(2);
+  });
+
+  test('does not start a job that already has its trigger VM', async () => {
+    const { started, deps } = setup({
+      vms: [vm({ name: 'runbox-55' })],
+      runners: { 'acme/widgets': [] },
+      queued: [queuedJob({ id: 55 }), queuedJob({ id: 56 })],
+    });
+    await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([56]);
+  });
+
+  test('ignores queued jobs without a runbox label', async () => {
+    const { started, deps } = setup({
+      queued: [queuedJob({ id: 55, labels: ['ubuntu-latest'] })],
+    });
+    await createReconcile(deps)(NOW);
+    expect(started).toEqual([]);
   });
 });

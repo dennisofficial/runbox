@@ -27,15 +27,20 @@ const parseInteger = (key: SpecKey, raw: string): number | null => {
   return value;
 };
 
+/** The first `runbox` or `runbox/...` label, or null. The label is the job's routing token. */
+export function runboxLabel(labels: string[]): string | null {
+  return (
+    labels.find((candidate) => candidate === 'runbox' || candidate.startsWith('runbox/')) ?? null
+  );
+}
+
 /**
  * Returns the spec for the first `runbox` label, or null when no label starts with `runbox`
  * and when a `runbox/...` label is malformed (unknown key, bad or out-of-range value).
  */
 export function parseRunsOn(labels: string[]): RunnerSpec | null {
-  const label = labels.find(
-    (candidate) => candidate === 'runbox' || candidate.startsWith('runbox/'),
-  );
-  if (label === undefined) return null;
+  const label = runboxLabel(labels);
+  if (label === null) return null;
 
   const spec: RunnerSpec = { ...DEFAULT_SPEC };
   if (label === 'runbox') return spec;
