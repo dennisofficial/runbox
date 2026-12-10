@@ -10,6 +10,7 @@ RUNNER_SHA256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 PREBUILT_RUNNER="/home/runner"
 RUNNER_HOME="/opt/runbox-runner"
 LOG="/var/log/runbox-runner.log"
+HOOK_DIR="/opt/runbox-hooks"
 
 wait_for_docker() {
   for _ in $(seq 1 90); do
@@ -42,8 +43,133 @@ choose_runner() {
   ./bin/installdependencies.sh >/dev/null 2>&1 || true
 }
 
+# Writes the two GitHub Actions job hooks and the sampler they share. The runner exposes them to
+# the job through ACTIONS_RUNNER_HOOK_JOB_STARTED and ACTIONS_RUNNER_HOOK_JOB_COMPLETED; the
+# completed hook prints one RUNBOX_USAGE line so a job's real size shows in its log.
+setup_usage_hooks() {
+  mkdir -p "$HOOK_DIR"
+
+  cat > "$HOOK_DIR/usage-sampler.sh" <<'RUNBOX_SAMPLER'
+#!/usr/bin/env bash
+# Background sampler for one job. Appends "cpu_busy_pct mem_used_mb disk_used_gb" every interval
+# until the stop file appears. Pure shell and awk, no extra packages.
+set -u
+dir="${RUNBOX_USAGE_DIR:-/tmp/runbox-usage}"
+data="${HOME:-/root}/docker"
+interval="${RUNBOX_USAGE_INTERVAL:-5}"
+
+cpu_counters() {
+  awk '/^cpu /{ idle=$5; total=0; for (i=2;i<=NF;i++) total+=$i; print idle, total; exit }' /proc/stat 2>/dev/null
+}
+mem_total_kb() {
+  awk '/^MemTotal:/{ print $2; exit }' /proc/meminfo 2>/dev/null
+}
+mem_avail_kb() {
+  awk '/^MemAvailable:/{ print $2; exit }' /proc/meminfo 2>/dev/null
+}
+disk_used_gb() {
+  df -Pk "$1" 2>/dev/null | awk 'NR==2{ printf "%d", $3/1048576 }'
+}
+
+total_kb="$(mem_total_kb)"
+read -r prev_idle prev_total < <(cpu_counters)
+[ -n "${prev_total:-}" ] || prev_total=0
+[ -n "${prev_idle:-}" ] || prev_idle=0
+
+while :; do
+  sleep "$interval" || break
+  [ -f "$dir/stop" ] && break
+  read -r cur_idle cur_total < <(cpu_counters)
+  [ -n "${cur_total:-}" ] || continue
+  dt=$((cur_total - prev_total))
+  di=$((cur_idle - prev_idle))
+  cpu=0
+  [ "$dt" -gt 0 ] && cpu=$(( 100 * (dt - di) / dt ))
+  avail="$(mem_avail_kb)"
+  mem=0
+  [ -n "$avail" ] && [ -n "$total_kb" ] && mem=$(( (total_kb - avail) / 1024 ))
+  root_gb="$(disk_used_gb /)"
+  data_gb="$(disk_used_gb "$data")"
+  disk=$(( ${root_gb:-0} > ${data_gb:-0} ? ${root_gb:-0} : ${data_gb:-0} ))
+  echo "$cpu $mem $disk" >> "$dir/samples"
+  prev_idle="$cur_idle"
+  prev_total="$cur_total"
+done
+RUNBOX_SAMPLER
+
+  cat > "$HOOK_DIR/usage-started.sh" <<'RUNBOX_STARTED'
+#!/usr/bin/env bash
+# GitHub Actions job-start hook. Records VM totals, clears the previous job's samples and starts
+# the detached sampler. It must never fail the job, so every step is best-effort and it exits 0.
+set +e
+{
+  hook_dir="$(cd "$(dirname "$0")" && pwd)"
+  dir="${RUNBOX_USAGE_DIR:-/tmp/runbox-usage}"
+  mkdir -p "$dir"
+  rm -f "$dir/stop"
+  : > "$dir/samples"
+  date +%s > "$dir/start_epoch"
+  nproc > "$dir/nproc" 2>/dev/null
+  awk '/^MemTotal:/{ print $2; exit }' /proc/meminfo > "$dir/mem_total_kb" 2>/dev/null
+  df -Pk / 2>/dev/null | awk 'NR==2{ printf "%d", $2/1048576 }' > "$dir/disk_total_gb"
+  data="${HOME:-/root}/docker"
+  if [ -d "$data" ]; then
+    df -Pk "$data" 2>/dev/null | awk 'NR==2{ printf "%d", $2/1048576 }' > "$dir/data_total_gb"
+  fi
+  setsid bash "$hook_dir/usage-sampler.sh" >/dev/null 2>&1 < /dev/null &
+} 2>/dev/null
+exit 0
+RUNBOX_STARTED
+
+  cat > "$HOOK_DIR/usage-completed.sh" <<'RUNBOX_COMPLETED'
+#!/usr/bin/env bash
+# GitHub Actions job-completed hook. Stops the sampler and prints exactly one RUNBOX_USAGE line as
+# JSON after the prefix. It must never fail the job, so every step is best-effort and it exits 0.
+set +e
+{
+  dir="${RUNBOX_USAGE_DIR:-/tmp/runbox-usage}"
+  now="$(date +%s)"
+  : > "$dir/stop"
+  start="$(cat "$dir/start_epoch" 2>/dev/null)"
+  [ -n "$start" ] || start="$now"
+  seconds=$(( now - start ))
+  [ "$seconds" -ge 0 ] || seconds=0
+  cpus="$(cat "$dir/nproc" 2>/dev/null)"
+  [ -n "$cpus" ] || cpus=1
+  mem_kb="$(cat "$dir/mem_total_kb" 2>/dev/null)"
+  [ -n "$mem_kb" ] || mem_kb=0
+  mem_total_mb=$(( mem_kb / 1024 ))
+  disk_total="$(cat "$dir/disk_total_gb" 2>/dev/null)"
+  [ -n "$disk_total" ] || disk_total=0
+  samples="$dir/samples"
+  [ -f "$samples" ] || : > "$samples"
+  stats="$(awk '
+    function p95(a, n,   i, j, t, v) {
+      if (n <= 0) return 0
+      for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j > 0 && a[j] > t; j--) a[j + 1] = a[j]; a[j + 1] = t }
+      v = int(0.95 * n); if (v < 1) v = 1; if (v > n) v = n
+      return int(a[v])
+    }
+    { n++; cpu[n] = $1 + 0; mem[n] = $2 + 0; dsk[n] = $3 + 0; sum += $1 + 0;
+      if ($1 + 0 > cmax) cmax = $1 + 0
+      if ($2 + 0 > mmax) mmax = $2 + 0
+      if ($3 + 0 > dmax) dmax = $3 + 0 }
+    END { cavg = (n > 0) ? int(sum / n) : 0; print n, cavg, p95(cpu, n), int(cmax), int(mmax), p95(mem, n), int(dmax) }
+  ' "$samples" 2>/dev/null)"
+  set -- $stats
+  count="${1:-0}"; cavg="${2:-0}"; cp95="${3:-0}"; cmax="${4:-0}"
+  mmax="${5:-0}"; mp95="${6:-0}"; dmax="${7:-0}"
+  echo 'RUNBOX_USAGE {"v":1,"cpus":'"$cpus"',"mem_total_mb":'"$mem_total_mb"',"disk_total_gb":'"$disk_total"',"seconds":'"$seconds"',"samples":'"$count"',"cpu_avg_pct":'"$cavg"',"cpu_p95_pct":'"$cp95"',"cpu_max_pct":'"$cmax"',"mem_peak_mb":'"$mmax"',"mem_p95_mb":'"$mp95"',"disk_peak_gb":'"$dmax"'}'
+} 2>/dev/null
+exit 0
+RUNBOX_COMPLETED
+
+  chmod 700 "$HOOK_DIR"/usage-*.sh 2>/dev/null || true
+}
+
 wait_for_docker
 choose_runner
+setup_usage_hooks
 
 if [ "${RUNBOX_PREPARE_ONLY:-}" = "1" ]; then
   echo "RUNBOX_PREPARE_OK"
@@ -60,6 +186,8 @@ umask 077
 printf '%s' "$RUNBOX_JIT" > "$RUNNER_HOME/.jitconfig"
 export RUNNER_ALLOW_RUNASROOT=1
 export RUNNER_TRACKING_ID=""
+export ACTIONS_RUNNER_HOOK_JOB_STARTED="$HOOK_DIR/usage-started.sh"
+export ACTIONS_RUNNER_HOOK_JOB_COMPLETED="$HOOK_DIR/usage-completed.sh"
 
 setsid nohup ./run.sh --jitconfig "$(cat "$RUNNER_HOME/.jitconfig")" >>"$LOG" 2>&1 &
 sleep 5
