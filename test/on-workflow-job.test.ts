@@ -393,6 +393,28 @@ describe('handleQueued pool claim', () => {
     expect((await handleQueued(deps, queuedEvent)).kind).toBe('started');
     expect(agent37.created).toHaveLength(1);
   });
+
+  test('a replayed queued for a job already claimed onto a pool VM starts nothing', async () => {
+    const agent37 = fakeAgent37([
+      poolVm({
+        status: 'running',
+        metadata: {
+          runbox: '1',
+          app_id: '123',
+          pool: '1',
+          label: 'runbox',
+          image: 'img',
+          state: 'claimed',
+          job_id: '42',
+        },
+      }),
+    ]);
+    const { deps } = setup({ agent37, settings: { image: 'img' } });
+    const result = await handleQueued(deps, queuedEvent);
+
+    expect(result).toEqual({ kind: 'already-started', vmName: 'runbox-pool-1' });
+    expect(agent37.created).toHaveLength(0);
+  });
 });
 
 describe('handleCompleted', () => {

@@ -206,6 +206,17 @@ export async function handleQueued(
     return { kind: 'already-started', vmName };
   }
 
+  // A replayed webhook for a job already claimed onto a pool VM must not start it again.
+  const claimedVm = live.find(
+    (vm) =>
+      isPoolVm(vm) &&
+      vm.metadata?.state === 'claimed' &&
+      vm.metadata?.job_id === String(event.job.id),
+  );
+  if (claimedVm !== undefined) {
+    return { kind: 'already-started', vmName: claimedVm.name };
+  }
+
   const [owner = '', repoName = ''] = event.repo.split('/');
   const runFromFork = await deps.github.isForkRun({
     installationId: event.installationId,
