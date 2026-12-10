@@ -1,19 +1,30 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
 import { decideQueued } from '../core/decide';
-import { type RunnerSpec, runboxLabel } from '../core/label';
+import { canonicalLabel, type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
+import { type PoolEntry, pickClaimable } from '../core/pool';
 import { ownedVms } from '../core/scope';
+import { isPoolVm, toPoolVm } from './pool';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
 
 /** Only instances whose name starts with this prefix belong to this deployment. */
 export const RUNBOX_VM_PREFIX = 'runbox-';
 
+/** The claim directory on a pool VM. The first exec to `mkdir` it wins; later claimers see it exist. */
+const CLAIM_DIR = '/root/.runbox-claim';
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 export type ControllerSettings = {
   maxVms: number;
   allowPublicRepos: boolean;
   /** This deployment's GitHub App id. VMs are scoped by it on one shared Agent37 account. */
   appId: number;
+  /** Pre-booted, stopped pool VMs to keep per label. Empty means no pool. */
+  pool: PoolEntry[];
+  /** The pinned image a claimable pool VM must have been built from. */
+  image: string;
 };
 
 export type ControllerDeps = {
@@ -91,6 +102,97 @@ const metadataFor = (
   app_id: String(appId),
 });
 
+/** Writes the bootstrap script on the VM and runs it, passing the JIT config when it is not VM env. */
+function bootstrapCommand(script: string, jit?: string): string {
+  const scriptB64 = Buffer.from(script, 'utf8').toString('base64');
+  const base = `echo ${scriptB64} | base64 -d > /tmp/runbox-bootstrap.sh && chmod 700 /tmp/runbox-bootstrap.sh`;
+  if (jit === undefined) return `${base} && bash /tmp/runbox-bootstrap.sh`;
+  const jitB64 = Buffer.from(jit, 'utf8').toString('base64');
+  return `${base} && echo ${jitB64} | base64 -d > /tmp/runbox-jit && RUNBOX_JIT="$(cat /tmp/runbox-jit)" bash /tmp/runbox-bootstrap.sh; rc=$?; rm -f /tmp/runbox-jit; exit $rc`;
+}
+
+/** Polls a just-started VM until its exec endpoint answers, so a claim does not race the boot. */
+async function waitForExec(agent37: Agent37Port, id: string, attempts = 60): Promise<boolean> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      if ((await agent37.exec(id, 'true')).exitCode === 0) return true;
+    } catch {
+      // The VM is still booting; exec is not ready yet.
+    }
+    await sleep(500);
+  }
+  return false;
+}
+
+/**
+ * Claims a stopped pool VM for a job: start it, wait for exec, win the claim directory, record the
+ * claim in metadata, then run the bootstrap with the job's JIT config. Returns the VM name, or null
+ * when no VM fits or two claims are lost, so the caller falls back to a cold create.
+ */
+async function claimPoolVm(
+  deps: ControllerDeps,
+  input: {
+    live: Agent37Vm[];
+    installationId: number;
+    job: { id: number; labels: string[] };
+    repo: string;
+    spec: RunnerSpec;
+  },
+): Promise<string | null> {
+  const label = canonicalLabel(input.spec);
+  const poolVms = input.live.filter(isPoolVm).map(toPoolVm);
+  if (poolVms.length === 0) return null;
+  const exclude = new Set<string>();
+  const [owner = '', repoName = ''] = input.repo.split('/');
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const target = pickClaimable({
+      vms: poolVms,
+      label,
+      image: deps.settings.image,
+      exclude,
+    });
+    if (target === null) return null;
+    exclude.add(target.name);
+    try {
+      await deps.agent37.startVm(target.id);
+      if (!(await waitForExec(deps.agent37, target.id))) continue;
+      // First exec to create the claim directory wins; a loser sees it already exist (non-zero).
+      if ((await deps.agent37.exec(target.id, `mkdir ${CLAIM_DIR}`)).exitCode !== 0) continue;
+      await deps.agent37
+        .updateMetadata(target.id, {
+          pool: '1',
+          app_id: String(deps.settings.appId),
+          state: 'claimed',
+          job_id: String(input.job.id),
+          repo: input.repo,
+          installation_id: String(input.installationId),
+          label,
+          image: deps.settings.image,
+        })
+        .catch(() => undefined);
+      const jit = await deps.github.generateJitConfig({
+        installationId: input.installationId,
+        owner,
+        repo: repoName,
+        name: target.name,
+        labels: input.job.labels,
+      });
+      const result = await deps.agent37.exec(
+        target.id,
+        bootstrapCommand(deps.bootstrapScript, jit),
+      );
+      if (result.exitCode !== 0) {
+        throw new Error(`bootstrap failed for ${target.name}: ${result.stderr.slice(0, 500)}`);
+      }
+      return target.name;
+    } catch (error) {
+      console.log(`runbox: pool claim ${target.name} failed: ${(error as Error).message}`);
+    }
+  }
+  return null;
+}
+
 export async function handleQueued(
   deps: ControllerDeps,
   event: QueuedEvent,
@@ -115,7 +217,7 @@ export async function handleQueued(
     job: event.job,
     maxVms: deps.settings.maxVms,
     allowPublicRepos: deps.settings.allowPublicRepos,
-    runningVmCount: live.length,
+    runningVmCount: live.filter((vm) => vm.status !== 'stopped').length,
     repoIsPublic: event.repoIsPublic,
     runFromFork,
   });
@@ -125,6 +227,20 @@ export async function handleQueued(
   }
 
   const spec = decision.spec;
+
+  // A warm pool VM boots from a stopped snapshot in a few seconds. Claim one before paying for a
+  // cold create; on no fit or a lost claim, fall through to the cold path.
+  const claimed = await claimPoolVm(deps, {
+    live,
+    installationId: event.installationId,
+    job: event.job,
+    repo: event.repo,
+    spec,
+  });
+  if (claimed !== null) {
+    return { kind: 'started', vmName: claimed, spec };
+  }
+
   const label = runboxLabel(event.job.labels) ?? 'runbox';
   const jit = await deps.github.generateJitConfig({
     installationId: event.installationId,
@@ -183,17 +299,13 @@ export async function handleQueued(
   const ranked = ownedVms(
     await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
     deps.settings.appId,
-  );
+  ).filter((candidate) => candidate.status !== 'stopped');
   if (isBeyondMaxVms({ vms: ranked, maxVms: deps.settings.maxVms, selfName: vmName })) {
     await deps.agent37.deleteVm(vm.id);
     return defer(event.job.id, 'max-vms');
   }
 
-  const encoded = Buffer.from(deps.bootstrapScript, 'utf8').toString('base64');
-  const script = await deps.agent37.exec(
-    vm.id,
-    `echo ${encoded} | base64 -d > /tmp/runbox-bootstrap.sh && chmod 700 /tmp/runbox-bootstrap.sh && bash /tmp/runbox-bootstrap.sh`,
-  );
+  const script = await deps.agent37.exec(vm.id, bootstrapCommand(deps.bootstrapScript));
   if (script.exitCode !== 0) {
     throw new Error(`bootstrap failed for ${vmName}: ${script.stderr.slice(0, 500)}`);
   }

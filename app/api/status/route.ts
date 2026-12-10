@@ -11,5 +11,6 @@ export async function GET(request: Request): Promise<Response> {
     return Response.json({ error: 'unauthorized' }, { status: 401 });
   }
   const controller = createController(env);
-  return Response.json(await controller.github.describeApp());
+  const [app, pool] = await Promise.all([controller.github.describeApp(), controller.poolStatus()]);
+  return Response.json({ ...app, pool });
 }
