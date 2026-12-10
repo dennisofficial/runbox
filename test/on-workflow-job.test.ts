@@ -202,6 +202,35 @@ describe('handleQueued', () => {
     expect(agent37.created).toHaveLength(1);
   });
 
+  test('a create that races past the pre-check deletes itself when over the limit', async () => {
+    const agent37 = fakeAgent37();
+    const realList = agent37.listVms.bind(agent37);
+    let calls = 0;
+    agent37.listVms = async (input) => {
+      calls += 1;
+      // Job 43's pre-create count is stale: it hides the VM job 42 just created, so both jobs
+      // believe the deployment is under the limit and both create.
+      if (calls === 3) return [];
+      return realList(input);
+    };
+    const { deps } = setup({ agent37, settings: { maxVms: 1 } });
+
+    const first = await handleQueued(deps, queuedEvent);
+    expect(first).toEqual({
+      kind: 'started',
+      vmName: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+
+    const second = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
+    expect(second).toEqual({ kind: 'deferred', reason: 'max-vms' });
+    expect(agent37.created).toHaveLength(2);
+    expect((await realList({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual(['runbox-42']);
+  });
+
   test('defers on Agent37 quota without healing the template', async () => {
     const agent37 = fakeAgent37();
     agent37.createVm = async () => {
