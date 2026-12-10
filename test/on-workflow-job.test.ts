@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../src/agent37/client';
 import {
+  BOOTSTRAP_TIMEOUT_MS,
   type ControllerDeps,
   type ControllerSettings,
   handleCompleted,
@@ -16,20 +17,24 @@ type Created = {
 
 type FakeAgent37 = Agent37Port & {
   created: Created[];
+  execTimeouts: Array<number | undefined>;
 };
 
 const fakeAgent37 = (seed: Agent37Vm[] = []): FakeAgent37 => {
   const created: Created[] = [];
+  const execTimeouts: Array<number | undefined> = [];
   const vms: Agent37Vm[] = [...seed];
   return {
     created,
+    execTimeouts,
     async createVm({ name, type, env, metadata }) {
       created.push({ name, type, env, metadata });
       const vm = { id: `vm-${name}`, name, status: 'running', createdAt: 0, metadata };
       vms.push(vm);
       return vm;
     },
-    async exec() {
+    async exec(_id, _command, options) {
+      execTimeouts.push(options?.timeoutMs);
       return { exitCode: 0, stdout: 'RUNBOX_RUNNER_STARTED', stderr: '' };
     },
     async deleteVm(id) {
@@ -111,6 +116,13 @@ describe('handleQueued', () => {
     expect(agent37.created).toHaveLength(1);
     expect(agent37.created[0]?.name).toBe('runbox-42');
     expect(agent37.created[0]?.env.RUNBOX_JIT).toBe('JIT-CONFIG');
+  });
+
+  test('runs the bootstrap with a deadline, so a stuck VM cannot hang the webhook', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+
+    expect(agent37.execTimeouts).toEqual([BOOTSTRAP_TIMEOUT_MS]);
   });
 
   test('sets instance metadata so reconcile can map the VM to its runner', async () => {

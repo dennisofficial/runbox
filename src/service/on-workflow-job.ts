@@ -9,6 +9,8 @@ import { chooseVmType, type VmType } from '../core/vm-type';
 
 /** Only instances whose name starts with this prefix belong to this deployment. */
 export const RUNBOX_VM_PREFIX = 'runbox-';
+/** The bootstrap starts the runner and returns; a VM that does not answer by then is broken. */
+export const BOOTSTRAP_TIMEOUT_MS = 120_000;
 
 export type ControllerSettings = {
   maxVms: number;
@@ -208,7 +210,9 @@ export async function handleQueued(
     return defer(event.job.id, 'max-vms');
   }
 
-  const script = await deps.agent37.exec(vm.id, bootstrapCommand(deps.bootstrapScript));
+  const script = await deps.agent37.exec(vm.id, bootstrapCommand(deps.bootstrapScript), {
+    timeoutMs: BOOTSTRAP_TIMEOUT_MS,
+  });
   if (script.exitCode !== 0) {
     throw new Error(`bootstrap failed for ${vmName}: ${script.stderr.slice(0, 500)}`);
   }
