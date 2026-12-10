@@ -2,7 +2,6 @@ import type { Agent37Port, Agent37Vm } from '../agent37/client';
 import {
   decideAdopt,
   decideReap,
-  MAX_LIFETIME_MS,
   NO_RUNNER_GRACE_MS,
   type QueuedMatch,
   type RunnerInfo,
@@ -11,18 +10,9 @@ import {
   type VmSupply,
 } from '../core/decide';
 import { parseRunsOn, runboxLabel } from '../core/label';
-import {
-  claimedJobIds,
-  decidePoolDelete,
-  decideRefill,
-  decideStop,
-  type PoolVm,
-} from '../core/pool';
 import { ownedVms } from '../core/scope';
-import { chooseVmType } from '../core/vm-type';
 import type { GithubJob } from '../github/app';
 import { type ControllerSettings, type QueuedResult, RUNBOX_VM_PREFIX } from './on-workflow-job';
-import { isPoolVm, newPoolVmName, toPoolVm } from './pool';
 
 /** Cron orchestration: reap VMs by their runner state, then adopt lost queued jobs. */
 
@@ -69,24 +59,12 @@ export function createReconcile(deps: ReconcileDeps) {
       await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
       deps.settings.appId,
     );
-    const poolVmsRaw = vms.filter(isPoolVm);
-    const jobVms = vms.filter((vm) => !isPoolVm(vm));
 
-    // Refill and drain the pool, then reap and adopt the job VMs only; pool VMs have their own life.
-    const runningCount = vms.filter((vm) => vm.status !== 'stopped').length;
-    const deletedPoolIds = await maintainPool(deps, poolVmsRaw, runningCount, now, summary);
-
-    const runnersByRepo = await listRunnersByRepo(deps, jobVms, summary);
-    const reaped = await reapVms(deps, jobVms, runnersByRepo, now, summary);
-    const liveVms = jobVms.filter((vm) => !reaped.has(vm.id));
+    const runnersByRepo = await listRunnersByRepo(deps, vms, summary);
+    const reaped = await reapVms(deps, vms, runnersByRepo, now, summary);
+    const liveVms = vms.filter((vm) => !reaped.has(vm.id));
     const supply = buildSupply(liveVms, runnersByRepo, now);
-    const claimedIds = claimedJobIds(
-      poolVmsRaw.filter((vm) => !deletedPoolIds.has(vm.id)).map(toPoolVm),
-    );
-    const liveVmNames = [
-      ...liveVms.map((vm) => vm.name),
-      ...claimedIds.map((id) => `runbox-${id}`),
-    ];
+    const liveVmNames = liveVms.map((vm) => vm.name);
 
     for (const installationId of installations) {
       try {
@@ -182,101 +160,6 @@ async function reapVms(
     }
   }
   return reaped;
-}
-
-/**
- * Keeps the warm pool stocked and drained: stop the booted VMs, delete image-changed or stale ones,
- * and create the missing ones up to the running-VM headroom. Returns the ids it deleted.
- */
-async function maintainPool(
-  deps: ReconcileDeps,
-  poolRaw: Agent37Vm[],
-  runningCount: number,
-  now: number,
-  summary: ReconcileSummary,
-): Promise<Set<string>> {
-  const deleted = new Set<string>();
-  const poolVms: PoolVm[] = poolRaw.map(toPoolVm);
-
-  const readyNames = new Set<string>();
-  for (const vm of poolVms) {
-    if (vm.status !== 'running' || vm.claimed) continue;
-    try {
-      const result = await deps.agent37.exec(vm.id, 'docker info --format {{.ServerVersion}}');
-      if (result.exitCode === 0) readyNames.add(vm.name);
-    } catch {
-      // Not ready yet; the next tick checks again.
-    }
-  }
-  for (const name of decideStop({ vms: poolVms, readyNames, now, minAgeMs: 30_000 })) {
-    const vm = poolVms.find((candidate) => candidate.name === name);
-    if (vm === undefined) continue;
-    try {
-      await deps.agent37.stopVm(vm.id);
-    } catch (error) {
-      summary.errors.push(`stop pool ${name}: ${(error as Error).message}`);
-    }
-  }
-
-  for (const { name, reason } of decidePoolDelete({
-    vms: poolVms,
-    image: deps.settings.image,
-    now,
-    maxLifetimeMs: MAX_LIFETIME_MS,
-  })) {
-    const vm = poolVms.find((candidate) => candidate.name === name);
-    if (vm === undefined) continue;
-    // A claim made without a metadata write is still real: never delete a VM that holds a claim.
-    if (reason === 'stuck-booting') {
-      try {
-        if ((await deps.agent37.exec(vm.id, 'test -d /root/.runbox-claim')).exitCode === 0)
-          continue;
-      } catch {
-        continue;
-      }
-    }
-    try {
-      await deps.agent37.deleteVm(vm.id);
-      deleted.add(vm.id);
-      summary.deleted.push({ vmName: name, reason: `pool-${reason}` });
-    } catch (error) {
-      summary.errors.push(`delete pool ${name}: ${(error as Error).message}`);
-    }
-  }
-
-  const remaining = poolVms.filter((vm) => !deleted.has(vm.id));
-  const creates = decideRefill({
-    entries: deps.settings.pool,
-    vms: remaining,
-    image: deps.settings.image,
-    runningCount,
-    maxVms: deps.settings.maxVms,
-  });
-  for (const { label, spec } of creates) {
-    const name = newPoolVmName();
-    const vmType = chooseVmType({ share: deps.settings.perfShare, random: Math.random });
-    try {
-      await deps.agent37.createVm({
-        name,
-        spec,
-        type: vmType,
-        env: { RUNBOX_VM_TYPE: vmType },
-        metadata: {
-          runbox: '1',
-          app_id: String(deps.settings.appId),
-          pool: '1',
-          label,
-          image: deps.settings.image,
-          state: 'booting',
-          vm_type: vmType,
-        },
-        idempotencyKey: name,
-      });
-    } catch (error) {
-      summary.errors.push(`create pool ${name}: ${(error as Error).message}`);
-    }
-  }
-  return deleted;
 }
 
 function buildSupply(vms: Agent37Vm[], runnersByRepo: RunnersByRepo, now: number): VmSupply[] {

@@ -94,38 +94,7 @@ describe('createVm error codes', () => {
   });
 });
 
-describe('pool lifecycle calls', () => {
-  test('startVm posts to the start endpoint and accepts 202', async () => {
-    let seen = '';
-    const ok = client(async (url, init) => {
-      seen = `${init?.method} ${url}`;
-      return new Response('', { status: 202 });
-    });
-    await ok.startVm('vm-1');
-    expect(seen).toContain('POST');
-    expect(seen).toContain('/instances/vm-1/start');
-  });
-
-  test('stopVm posts to the stop endpoint and treats 404 as success', async () => {
-    let seen = '';
-    const ok = client(async (url, init) => {
-      seen = `${init?.method} ${url}`;
-      return new Response('', { status: 404 });
-    });
-    await ok.stopVm('vm-1');
-    expect(seen).toContain('/instances/vm-1/stop');
-  });
-
-  test('updateMetadata patches the instance with a metadata body', async () => {
-    let body: unknown;
-    const ok = client(async (_url, init) => {
-      body = JSON.parse(String(init?.body));
-      return new Response('', { status: 200 });
-    });
-    await ok.updateMetadata('vm-1', { state: 'claimed' });
-    expect(body).toEqual({ metadata: { state: 'claimed' } });
-  });
-
+describe('exec timeout', () => {
   test('exec sends the deadline in seconds so a hung probe cannot outlive it', async () => {
     let body: { command?: string; timeout?: number } = {};
     const ok = client(async (_url, init) => {

@@ -1,18 +1,10 @@
 import { createAgent37Client } from '../agent37/client';
-import { type PoolCounts, parsePool, poolCounts } from '../core/pool';
-import { ownedVms } from '../core/scope';
 import type { Env } from '../env';
 import { createGithubApp, type GithubPort } from '../github/app';
 import { BOOTSTRAP_SCRIPT } from '../runner/bootstrap';
 import { RUNNER_IMAGE } from '../runner/image';
 import { ensureTemplate } from './ensure-template';
-import {
-  type ControllerDeps,
-  type ControllerSettings,
-  handleQueued,
-  RUNBOX_VM_PREFIX,
-} from './on-workflow-job';
-import { isPoolVm, toPoolVm } from './pool';
+import { type ControllerDeps, type ControllerSettings, handleQueued } from './on-workflow-job';
 import { createReconcile, type ReconcileDeps } from './reconcile';
 
 /** Builds the real adapters from env. Single tenant: one GitHub App, one Agent37 key. */
@@ -21,7 +13,6 @@ export function createController(env: Env): {
   deps: ControllerDeps;
   github: GithubPort;
   reconcile: ReturnType<typeof createReconcile>;
-  poolStatus(): Promise<PoolCounts>;
 } {
   const github = createGithubApp({
     appId: env.GITHUB_APP_ID,
@@ -36,8 +27,6 @@ export function createController(env: Env): {
     maxVms: env.RUNBOX_MAX_VMS,
     allowPublicRepos: env.RUNBOX_ALLOW_PUBLIC_REPOS,
     appId: env.GITHUB_APP_ID,
-    pool: parsePool(env.RUNBOX_POOL),
-    image: RUNNER_IMAGE,
     perfShare: env.RUNBOX_PERF_SHARE,
   };
 
@@ -50,7 +39,6 @@ export function createController(env: Env): {
       await ensureTemplate(agent37, env.RUNBOX_TEMPLATE, RUNNER_IMAGE);
     },
     now: () => Date.now(),
-    sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 
   const reconcileDeps: ReconcileDeps = {
@@ -71,9 +59,5 @@ export function createController(env: Env): {
     deps,
     github,
     reconcile: createReconcile(reconcileDeps),
-    async poolStatus() {
-      const vms = ownedVms(await agent37.listVms({ prefix: RUNBOX_VM_PREFIX }), settings.appId);
-      return poolCounts(vms.filter(isPoolVm).map(toPoolVm));
-    },
   };
 }
