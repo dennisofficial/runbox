@@ -62,6 +62,47 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
   && node --version \
   && npm --version
 
+# Node 22 and 24 in the runner tool cache, so actions/setup-node with node-version 22 or 24
+# resolves them with no download. The layout is exactly what @actions/tool-cache looks for:
+# /opt/hostedtoolcache/node/<semver>/x64 with the official linux-x64 tarball unpacked inside and an
+# empty <semver>/x64.complete marker beside it. The system Node above stays the default `node`; the
+# cache is separate. Versions are the current latest of each line, resolved at build time from
+# nodejs.org/dist/index.json and sha256-verified against that release's SHASUMS256.txt.
+RUN set -eux; \
+    mkdir -p /opt/hostedtoolcache/node; \
+    index="$(curl -fsSL --retry 3 https://nodejs.org/dist/index.json)"; \
+    for major in 22 24; do \
+      version="$(printf '%s' "$index" | jq -r --arg m "v${major}." '[.[] | select(.version|startswith($m))][0].version')"; \
+      [ -n "$version" ] && [ "$version" != "null" ]; \
+      ver="${version#v}"; \
+      cd /tmp; \
+      curl -fsSL --retry 3 -o "node-${version}-linux-x64.tar.xz" "https://nodejs.org/dist/${version}/node-${version}-linux-x64.tar.xz"; \
+      curl -fsSL --retry 3 -o SHASUMS256.txt "https://nodejs.org/dist/${version}/SHASUMS256.txt"; \
+      grep " node-${version}-linux-x64.tar.xz$" SHASUMS256.txt | sha256sum -c -; \
+      tar -xJf "node-${version}-linux-x64.tar.xz"; \
+      mkdir -p "/opt/hostedtoolcache/node/${ver}"; \
+      rm -rf "/opt/hostedtoolcache/node/${ver}/x64"; \
+      mv "node-${version}-linux-x64" "/opt/hostedtoolcache/node/${ver}/x64"; \
+      touch "/opt/hostedtoolcache/node/${ver}/x64.complete"; \
+      rm -f "node-${version}-linux-x64.tar.xz" SHASUMS256.txt; \
+      "/opt/hostedtoolcache/node/${ver}/x64/bin/node" --version; \
+    done; \
+    ls /opt/hostedtoolcache/node
+
+# Bun, system-wide at /usr/local/bin/bun with a bunx symlink, so a job can run `bun` before any
+# setup action. The latest stable release, resolved from the redirect on the releases/latest URL,
+# and checked by running `bun --version`.
+RUN set -eux; \
+    tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/oven-sh/bun/releases/latest)"; \
+    tag="${tag##*/}"; \
+    cd /tmp; \
+    curl -fsSL --retry 3 -o bun.zip "https://github.com/oven-sh/bun/releases/download/${tag}/bun-linux-x64.zip"; \
+    unzip -o -q bun.zip; \
+    install -m 755 bun-linux-x64/bun /usr/local/bin/bun; \
+    ln -sfn /usr/local/bin/bun /usr/local/bin/bunx; \
+    rm -rf bun.zip bun-linux-x64; \
+    bun --version
+
 # Python 3 with pip and venv. The base ships python3 but neither pip nor ensurepip, and every job
 # that touches Python assumes `python3 -m pip` and `python3 -m venv` work.
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-venv \
