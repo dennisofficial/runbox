@@ -49,6 +49,7 @@ export function createController(env: Env): {
       await ensureTemplate(agent37, env.RUNBOX_TEMPLATE, RUNNER_IMAGE);
     },
     now: () => Date.now(),
+    sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 
   const reconcileDeps: ReconcileDeps = {

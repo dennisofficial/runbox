@@ -2,7 +2,7 @@ import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/clien
 import { decideQueued } from '../core/decide';
 import { canonicalLabel, type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
-import { type PoolEntry, pickClaimable } from '../core/pool';
+import { claimProbe, MAX_CLAIM_ATTEMPTS, type PoolEntry, pickClaimable } from '../core/pool';
 import { ownedVms } from '../core/scope';
 import { isPoolVm, toPoolVm } from './pool';
 
@@ -13,8 +13,6 @@ export const RUNBOX_VM_PREFIX = 'runbox-';
 
 /** The claim directory on a pool VM. The first exec to `mkdir` it wins; later claimers see it exist. */
 const CLAIM_DIR = '/root/.runbox-claim';
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export type ControllerSettings = {
   maxVms: number;
@@ -49,6 +47,8 @@ export type ControllerDeps = {
   /** Re-syncs the Agent37 runner template with the pinned image; used once to heal a missing template. */
   ensureTemplate(): Promise<void>;
   now(): number;
+  /** Waits between `docker info` probes during a claim; tests pass a fake that advances `now`. */
+  sleep(ms: number): Promise<void>;
 };
 
 export type QueuedEvent = {
@@ -111,23 +111,33 @@ function bootstrapCommand(script: string, jit?: string): string {
   return `${base} && echo ${jitB64} | base64 -d > /tmp/runbox-jit && RUNBOX_JIT="$(cat /tmp/runbox-jit)" bash /tmp/runbox-bootstrap.sh; rc=$?; rm -f /tmp/runbox-jit; exit $rc`;
 }
 
-/** Polls a just-started VM until its exec endpoint answers, so a claim does not race the boot. */
-async function waitForExec(agent37: Agent37Port, id: string, attempts = 60): Promise<boolean> {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
+/**
+ * Probes `docker info` on a just-started VM until it answers or the claim deadline passes. A
+ * stopped VM greets docker in a few seconds; one still silent past CLAIM_DOCKER_TIMEOUT_MS is
+ * abandoned. Returns false on the deadline, so the caller recycles the VM and claims another.
+ */
+async function waitForDocker(deps: ControllerDeps, id: string): Promise<boolean> {
+  const started = deps.now();
+  for (;;) {
+    let ready = false;
     try {
-      if ((await agent37.exec(id, 'true')).exitCode === 0) return true;
+      ready =
+        (await deps.agent37.exec(id, 'docker info --format {{.ServerVersion}}')).exitCode === 0;
     } catch {
       // The VM is still booting; exec is not ready yet.
     }
-    await sleep(500);
+    const decision = claimProbe({ ready, elapsedMs: deps.now() - started });
+    if (decision === 'ready') return true;
+    if (decision === 'give-up') return false;
+    await deps.sleep(500);
   }
-  return false;
 }
 
 /**
- * Claims a stopped pool VM for a job: start it, wait for exec, win the claim directory, record the
- * claim in metadata, then run the bootstrap with the job's JIT config. Returns the VM name, or null
- * when no VM fits or two claims are lost, so the caller falls back to a cold create.
+ * Claims a stopped pool VM for a job: start it, wait for docker, win the claim directory, record
+ * the claim in metadata, then run the bootstrap with the job's JIT config. A VM too slow to boot
+ * is deleted so reconcile refills the pool, and the next stopped VM is tried. Returns the VM name,
+ * or null when no VM fits or every claim is lost, so the caller falls back to a cold create.
  */
 async function claimPoolVm(
   deps: ControllerDeps,
@@ -145,7 +155,7 @@ async function claimPoolVm(
   const exclude = new Set<string>();
   const [owner = '', repoName = ''] = input.repo.split('/');
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt += 1) {
     const target = pickClaimable({
       vms: poolVms,
       label,
@@ -156,7 +166,12 @@ async function claimPoolVm(
     exclude.add(target.name);
     try {
       await deps.agent37.startVm(target.id);
-      if (!(await waitForExec(deps.agent37, target.id))) continue;
+      if (!(await waitForDocker(deps, target.id))) {
+        // Too slow to boot: drop it so reconcile refills the pool, and try the next stopped VM.
+        await deps.agent37.deleteVm(target.id).catch(() => undefined);
+        console.log(`runbox: pool ${target.name} did not answer docker in time, recycled`);
+        continue;
+      }
       // First exec to create the claim directory wins; a loser sees it already exist (non-zero).
       if ((await deps.agent37.exec(target.id, `mkdir ${CLAIM_DIR}`)).exitCode !== 0) continue;
       await deps.agent37

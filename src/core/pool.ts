@@ -124,6 +124,27 @@ export function decideStop(input: {
     .map((vm) => vm.name);
 }
 
+/**
+ * How long a started pool VM may take to answer `docker info` during a claim. A stopped VM
+ * normally greets docker in 2–6 s; one still silent at the deadline is abandoned so reconcile
+ * refills the pool and the job claims another, instead of the claim waiting on a dead VM.
+ */
+export const CLAIM_DOCKER_TIMEOUT_MS = 10_000;
+/** How many pool VMs one queued job may try before falling back to a cold create. */
+export const MAX_CLAIM_ATTEMPTS = 2;
+
+export type ClaimProbe = 'ready' | 'wait' | 'give-up';
+
+/** Decides one `docker info` probe during a claim: ready, keep waiting, or abandon this VM. */
+export function claimProbe(input: {
+  ready: boolean;
+  elapsedMs: number;
+  timeoutMs?: number;
+}): ClaimProbe {
+  if (input.ready) return 'ready';
+  return input.elapsedMs >= (input.timeoutMs ?? CLAIM_DOCKER_TIMEOUT_MS) ? 'give-up' : 'wait';
+}
+
 /** A running unclaimed pool VM older than this is a stuck boot and is replaced. */
 export const POOL_STUCK_BOOT_MS = 10 * 60 * 1000;
 /** A stopped pool VM older than this is replaced, to pick up security updates. */

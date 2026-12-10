@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { canonicalLabel, DEFAULT_SPEC } from '../src/core/label';
 import {
+  CLAIM_DOCKER_TIMEOUT_MS,
   claimedJobIds,
+  claimProbe,
   decidePoolDelete,
   decideRefill,
   decideStop,
@@ -263,5 +265,16 @@ describe('claimedJobIds', () => {
     expect(
       claimedJobIds([vm({ claimed: true, jobId: 5 }), vm({ claimed: false, jobId: null })]),
     ).toEqual([5]);
+  });
+});
+
+describe('claimProbe', () => {
+  test('ready wins over any elapsed time', () => {
+    expect(claimProbe({ ready: true, elapsedMs: CLAIM_DOCKER_TIMEOUT_MS * 10 })).toBe('ready');
+  });
+
+  test('waits before the deadline and gives up at it', () => {
+    expect(claimProbe({ ready: false, elapsedMs: CLAIM_DOCKER_TIMEOUT_MS - 1 })).toBe('wait');
+    expect(claimProbe({ ready: false, elapsedMs: CLAIM_DOCKER_TIMEOUT_MS })).toBe('give-up');
   });
 });

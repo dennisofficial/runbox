@@ -64,6 +64,8 @@ const setup = (
     settings?: Partial<ControllerSettings>;
     agent37?: FakeAgent37;
     forkRun?: boolean;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
   } = {},
 ) => {
   const agent37 = options.agent37 ?? fakeAgent37();
@@ -93,7 +95,8 @@ const setup = (
     ensureTemplate: async () => {
       ensureCalls.push('ensure');
     },
-    now: () => 1_000_000,
+    now: options.now ?? (() => 1_000_000),
+    sleep: options.sleep ?? (async () => {}),
   };
   return { agent37, jitCalls, ensureCalls, deps };
 };
@@ -414,6 +417,71 @@ describe('handleQueued pool claim', () => {
 
     expect(result).toEqual({ kind: 'already-started', vmName: 'runbox-pool-1' });
     expect(agent37.created).toHaveLength(0);
+  });
+
+  const slowClock = () => {
+    let clock = 0;
+    const now = () => clock;
+    const sleep = async (ms: number) => {
+      clock += ms;
+    };
+    return { now, sleep };
+  };
+
+  const dockerAnswers = (agent37: FakeAgent37, slowIds: Set<string>) => {
+    agent37.exec = async (id, command) => {
+      if (command.startsWith('docker info')) {
+        return { exitCode: slowIds.has(id) ? 1 : 0, stdout: '', stderr: '' };
+      }
+      return { exitCode: 0, stdout: 'RUNBOX_RUNNER_STARTED', stderr: '' };
+    };
+  };
+
+  const poolVmAt = (id: string, name: string): Agent37Vm => poolVm({ id, name, createdAt: 0 });
+
+  test('recycles a pool VM too slow to answer docker and claims the next one', async () => {
+    const agent37 = fakeAgent37([
+      poolVmAt('vm-slow', 'runbox-pool-slow'),
+      poolVmAt('vm-fast', 'runbox-pool-fast'),
+    ]);
+    dockerAnswers(agent37, new Set(['vm-slow']));
+    const { now, sleep } = slowClock();
+    const { deps } = setup({ agent37, settings: { image: 'img' }, now, sleep });
+
+    const result = await handleQueued(deps, queuedEvent);
+
+    expect(result).toEqual({
+      kind: 'started',
+      vmName: 'runbox-pool-fast',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+    expect(agent37.created).toHaveLength(0);
+    expect(agent37.started).toEqual(['vm-slow', 'vm-fast']);
+    expect((await agent37.listVms({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual([
+      'runbox-pool-fast',
+    ]);
+  });
+
+  test('after two slow claims it cold-creates and leaves both slow VMs deleted', async () => {
+    const agent37 = fakeAgent37([
+      poolVmAt('vm-slow-a', 'runbox-pool-a'),
+      poolVmAt('vm-slow-b', 'runbox-pool-b'),
+    ]);
+    dockerAnswers(agent37, new Set(['vm-slow-a', 'vm-slow-b']));
+    const { now, sleep } = slowClock();
+    const { deps } = setup({ agent37, settings: { image: 'img' }, now, sleep });
+
+    const result = await handleQueued(deps, queuedEvent);
+
+    expect(result).toEqual({
+      kind: 'started',
+      vmName: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+    expect(agent37.created[0]?.name).toBe('runbox-42');
+    expect((await agent37.listVms({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual([
+      'runbox-42',
+    ]);
   });
 });
 
