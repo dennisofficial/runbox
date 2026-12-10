@@ -46,13 +46,17 @@ export function createController(env: Env): {
     agent37,
     settings,
     startQueued: (installationId, job) =>
-      handleQueued(deps, {
-        installationId,
-        job: { id: job.id, labels: job.labels },
-        repo: job.repo,
-        repoIsPublic: job.repoIsPublic,
-        runId: job.runId,
-      }),
+      handleQueued(
+        deps,
+        {
+          installationId,
+          job: { id: job.id, labels: job.labels },
+          repo: job.repo,
+          repoIsPublic: job.repoIsPublic,
+          runId: job.runId,
+        },
+        { vmName: job.vmName },
+      ),
   };
 
   return {

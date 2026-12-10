@@ -207,17 +207,17 @@ describe('decideAdopt', () => {
     available: boolean,
     label = 'runbox',
     repo = 'acme/widgets',
+    jobId?: number,
   ): VmSupply => ({
     repo,
     label,
     name,
     available,
+    jobId,
   });
 
   test('starts every queued job when there is no supply', () => {
-    expect(decideAdopt({ queued: [queued(1), queued(2)], supply: [], liveVmNames: [] })).toEqual([
-      1, 2,
-    ]);
+    expect(decideAdopt({ queued: [queued(1), queued(2)], supply: [] })).toEqual([1, 2]);
   });
 
   test('starts only the deficit below the idle supply', () => {
@@ -225,7 +225,6 @@ describe('decideAdopt', () => {
       decideAdopt({
         queued: [queued(1), queued(2), queued(3)],
         supply: [vm('runbox-90', true)],
-        liveVmNames: ['runbox-90'],
       }),
     ).toEqual([1, 2]);
   });
@@ -235,18 +234,16 @@ describe('decideAdopt', () => {
       decideAdopt({
         queued: [queued(1)],
         supply: [vm('runbox-90', true)],
-        liveVmNames: ['runbox-90'],
       }),
     ).toEqual([]);
   });
 
-  test('does not start a job that already has its trigger VM', () => {
-    // Job 1 already has a booting VM (runbox-1), which counts as supply; job 2 needs one.
+  test('does not start a job that already has its booting trigger VM', () => {
+    // Job 1's trigger VM (runbox-1) is booting, so it covers job 1; job 2 needs a VM.
     expect(
       decideAdopt({
         queued: [queued(1), queued(2)],
-        supply: [vm('runbox-1', true)],
-        liveVmNames: ['runbox-1'],
+        supply: [vm('runbox-1', true, 'runbox', 'acme/widgets', 1)],
       }),
     ).toEqual([2]);
   });
@@ -256,7 +253,6 @@ describe('decideAdopt', () => {
       decideAdopt({
         queued: [queued(1)],
         supply: [vm('runbox-90', false)],
-        liveVmNames: ['runbox-90'],
       }),
     ).toEqual([1]);
   });
@@ -266,8 +262,26 @@ describe('decideAdopt', () => {
       decideAdopt({
         queued: [queued(1, 'runbox', 'acme/widgets'), queued(2, 'runbox/cpu=8', 'acme/widgets')],
         supply: [vm('runbox-90', true, 'runbox', 'acme/widgets')],
-        liveVmNames: ['runbox-90'],
       }),
     ).toEqual([2]);
+  });
+
+  test('starts a job whose trigger VM is busy running an older job', () => {
+    // Job 7's trigger VM runbox-7 is busy running an older job, so it cannot cover job 7.
+    expect(
+      decideAdopt({
+        queued: [queued(7)],
+        supply: [vm('runbox-7', false, 'runbox', 'acme/widgets', 7)],
+      }),
+    ).toEqual([7]);
+  });
+
+  test('starts exactly the deficit across several jobs', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(1), queued(2), queued(3), queued(4), queued(5)],
+        supply: [vm('runbox-90', true), vm('runbox-91', true)],
+      }),
+    ).toEqual([1, 2, 3]);
   });
 });

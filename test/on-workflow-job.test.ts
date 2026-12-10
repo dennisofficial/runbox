@@ -157,6 +157,19 @@ describe('handleQueued', () => {
     expect(agent37.created).toHaveLength(1);
   });
 
+  test('uses a caller-supplied VM name but keeps the job id in metadata', async () => {
+    const { agent37, deps } = setup();
+    const result = await handleQueued(deps, queuedEvent, { vmName: 'runbox-42-ab12cd34' });
+
+    expect(result).toEqual({
+      kind: 'started',
+      vmName: 'runbox-42-ab12cd34',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+    expect(agent37.created[0]?.name).toBe('runbox-42-ab12cd34');
+    expect(agent37.created[0]?.metadata.job_id).toBe('42');
+  });
+
   test('treats a create conflict (409) as already started', async () => {
     const agent37 = fakeAgent37();
     agent37.listVms = async () => [];
@@ -448,6 +461,28 @@ describe('handleCompleted', () => {
     expect((await agent37.listVms({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual([
       'runbox-42',
     ]);
+  });
+
+  test('deletes a VM that reconcile adopted under a suffixed name', async () => {
+    const agent37 = fakeAgent37();
+    // An adopted VM is named runbox-<job id>-<suffix>; the runner name carries the same suffix.
+    await agent37.createVm({
+      name: 'runbox-42-ab12cd34',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+      type: 'vm',
+      env: {},
+      metadata: { app_id: '123' },
+      idempotencyKey: 'runbox-42-ab12cd34',
+    });
+    const { deps } = setup({ agent37 });
+
+    const result = await handleCompleted(deps, {
+      runnerName: 'runbox-42-ab12cd34',
+      job: { startedAt: null, completedAt: null },
+    });
+
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42-ab12cd34', minutes: 0 });
+    expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
   });
 
   test('deletes nothing when runner_name is empty (job cancelled before a runner)', async () => {
