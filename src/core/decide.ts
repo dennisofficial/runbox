@@ -133,24 +133,29 @@ export type VmSupply = {
   label: string;
   name: string;
   available: boolean;
+  /** The queued job whose trigger VM this is, when the VM was created for a queued job. */
+  jobId?: number;
 };
 
 /**
  * Adoption keeps supply in step with demand. For each repo and label, start a VM only for the
- * queued jobs not covered by an idle or booting VM, so a backlog does not create one VM per job.
- * A job that already has its trigger VM is skipped: that VM is part of the supply.
+ * deficit of queued jobs over the available VMs (an idle runner, or one still booting within the
+ * grace window), so a backlog does not create one VM per job.
+ *
+ * A job counts as covered only when an available VM carries its id. A busy trigger VM does not
+ * cover its job: GitHub may have given that VM to an older job, leaving the job that named it
+ * without a VM. Counting by id, not by the VM name, lets the same VM cover the job it actually
+ * runs and asks for a fresh VM for the job that lost out.
  */
-export function decideAdopt(input: {
-  queued: QueuedMatch[];
-  supply: VmSupply[];
-  liveVmNames: string[];
-}): number[] {
-  const live = new Set(input.liveVmNames);
-  const availableByGroup = new Map<string, number>();
+export function decideAdopt(input: { queued: QueuedMatch[]; supply: VmSupply[] }): number[] {
+  const availableByGroup = new Map<string, { count: number; covered: Set<number> }>();
   for (const vm of input.supply) {
     if (!vm.available) continue;
     const key = `${vm.repo}\n${vm.label}`;
-    availableByGroup.set(key, (availableByGroup.get(key) ?? 0) + 1);
+    const entry = availableByGroup.get(key) ?? { count: 0, covered: new Set<number>() };
+    entry.count += 1;
+    if (vm.jobId !== undefined) entry.covered.add(vm.jobId);
+    availableByGroup.set(key, entry);
   }
 
   const groups = new Map<string, QueuedMatch[]>();
@@ -163,10 +168,14 @@ export function decideAdopt(input: {
 
   const toStart: number[] = [];
   for (const [key, jobs] of groups) {
-    const available = availableByGroup.get(key) ?? 0;
+    const supply = availableByGroup.get(key);
+    const available = supply?.count ?? 0;
     const deficit = Math.max(0, jobs.length - available);
-    const needVm = jobs.filter((job) => !live.has(`runbox-${job.id}`));
-    for (const job of needVm.slice(0, deficit)) toStart.push(job.id);
+    if (deficit === 0) continue;
+    // Jobs an available VM already covers are not started again; their VM is part of the supply.
+    const covered = supply?.covered ?? new Set<number>();
+    const candidates = jobs.filter((job) => !covered.has(job.id));
+    for (const job of candidates.slice(0, deficit)) toStart.push(job.id);
   }
   return toStart;
 }

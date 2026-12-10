@@ -65,7 +65,13 @@ export type QueuedResult =
 
 export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'max-vms' | 'fork-check';
 
-export const vmNameFor = (jobId: number): string => `${RUNBOX_VM_PREFIX}${jobId}`;
+/**
+ * The webhook names a VM after its job so a duplicate `queued` event maps to the same VM. A VM
+ * reconcile adopts for a job whose trigger VM another job took gets a suffix, so it never collides
+ * with that busy VM.
+ */
+export const vmNameFor = (jobId: number, suffix?: string): string =>
+  suffix === undefined ? `${RUNBOX_VM_PREFIX}${jobId}` : `${RUNBOX_VM_PREFIX}${jobId}-${suffix}`;
 
 /** One log line per deferral, so a full quota or region shows in the deployment logs. */
 const defer = (jobId: number, reason: DeferReason): QueuedResult => {
@@ -112,6 +118,8 @@ function bootstrapCommand(script: string, jit?: string): string {
 export async function handleQueued(
   deps: ControllerDeps,
   event: QueuedEvent,
+  /** A caller-supplied VM name; reconcile passes a unique one so it never collides. */
+  options: { vmName?: string } = {},
 ): Promise<QueuedResult> {
   // The routing label decides first: a job that is not for runbox never reaches GitHub, so a
   // non-runbox job can never fail here or spend an API call.
@@ -119,7 +127,7 @@ export async function handleQueued(
     return { kind: 'skipped', reason: 'no-label' };
   }
 
-  const vmName = vmNameFor(event.job.id);
+  const vmName = options.vmName ?? vmNameFor(event.job.id);
   const [owner = '', repoName = ''] = event.repo.split('/');
 
   // The VM list and the fork check are independent, so they run together instead of one after the

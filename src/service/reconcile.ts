@@ -12,7 +12,12 @@ import {
 import { parseRunsOn, runboxLabel } from '../core/label';
 import { ownedVms } from '../core/scope';
 import type { GithubJob } from '../github/app';
-import { type ControllerSettings, type QueuedResult, RUNBOX_VM_PREFIX } from './on-workflow-job';
+import {
+  type ControllerSettings,
+  type QueuedResult,
+  RUNBOX_VM_PREFIX,
+  vmNameFor,
+} from './on-workflow-job';
 
 /** Cron orchestration: reap VMs by their runner state, then adopt lost queued jobs. */
 
@@ -38,7 +43,15 @@ export type ReconcileDeps = {
   settings: ControllerSettings;
   startQueued(
     installationId: number,
-    job: { id: number; labels: string[]; repo: string; repoIsPublic: boolean; runId: number },
+    job: {
+      id: number;
+      labels: string[];
+      repo: string;
+      repoIsPublic: boolean;
+      runId: number;
+      /** A unique VM name for an adopted VM, so it never collides with a busy trigger VM. */
+      vmName: string;
+    },
   ): Promise<QueuedResult>;
 };
 
@@ -64,11 +77,10 @@ export function createReconcile(deps: ReconcileDeps) {
     const reaped = await reapVms(deps, vms, runnersByRepo, now, summary);
     const liveVms = vms.filter((vm) => !reaped.has(vm.id));
     const supply = buildSupply(liveVms, runnersByRepo, now);
-    const liveVmNames = liveVms.map((vm) => vm.name);
 
     for (const installationId of installations) {
       try {
-        await adoptQueuedJobs(deps, installationId, supply, liveVmNames, summary);
+        await adoptQueuedJobs(deps, installationId, supply, summary);
       } catch (error) {
         summary.errors.push(`installation ${installationId}: ${(error as Error).message}`);
       }
@@ -172,16 +184,21 @@ function buildSupply(vms: Agent37Vm[], runnersByRepo: RunnersByRepo, now: number
     const age = now - vm.createdAt;
     const available =
       state.kind === 'idle' || (state.kind === 'absent' && age <= NO_RUNNER_GRACE_MS);
-    supply.push({ repo, label, name: vm.name, available });
+    const rawJobId = vm.metadata?.job_id;
+    const jobId =
+      rawJobId !== undefined && Number.isInteger(Number(rawJobId)) ? Number(rawJobId) : undefined;
+    supply.push({ repo, label, name: vm.name, available, jobId });
   }
   return supply;
 }
+
+/** A fresh suffix so an adopted VM never collides with the busy trigger VM named for its job. */
+const adoptSuffix = (): string => crypto.randomUUID().replaceAll('-', '').slice(0, 8);
 
 async function adoptQueuedJobs(
   deps: ReconcileDeps,
   installationId: number,
   supply: VmSupply[],
-  liveVmNames: string[],
   summary: ReconcileSummary,
 ): Promise<void> {
   const queued = await deps.github.listQueuedJobs({ installationId });
@@ -197,7 +214,7 @@ async function adoptQueuedJobs(
     byId.set(job.id, job);
   }
 
-  for (const id of decideAdopt({ queued: matches, supply, liveVmNames })) {
+  for (const id of decideAdopt({ queued: matches, supply })) {
     const job = byId.get(id);
     if (job === undefined) continue;
     try {
@@ -207,6 +224,7 @@ async function adoptQueuedJobs(
         repo: `${job.owner}/${job.repo}`,
         repoIsPublic: job.repoIsPublic,
         runId: job.runId,
+        vmName: vmNameFor(job.id, adoptSuffix()),
       });
       if (result.kind === 'started') summary.started += 1;
     } catch (error) {

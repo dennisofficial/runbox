@@ -59,6 +59,7 @@ const setup = (options: {
   const deletedRunners: Array<{ repo: string; runnerId: number }> = [];
   const runnerCalls: string[] = [];
   const started: number[] = [];
+  const startedNames: string[] = [];
   const deps: ReconcileDeps = {
     github: {
       async listInstallations() {
@@ -89,10 +90,11 @@ const setup = (options: {
     },
     async startQueued(_installationId, job) {
       started.push(job.id);
-      return { kind: 'started', vmName: `runbox-${job.id}`, spec: { cpu: 4, mem: 8, disk: 30 } };
+      startedNames.push(job.vmName);
+      return { kind: 'started', vmName: job.vmName, spec: { cpu: 4, mem: 8, disk: 30 } };
     },
   };
-  return { agent37, deletedRunners, runnerCalls, started, deps };
+  return { agent37, deletedRunners, runnerCalls, started, startedNames, deps };
 };
 
 const vm = (overrides: Partial<Agent37Vm> = {}): Agent37Vm => ({
@@ -248,7 +250,19 @@ describe('reconcile adopt', () => {
 
   test('does not start a job that already has its trigger VM', async () => {
     const { started, deps } = setup({
-      vms: [vm({ name: 'runbox-55' })],
+      vms: [
+        vm({
+          name: 'runbox-55',
+          metadata: {
+            runbox: '1',
+            job_id: '55',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
       runners: { 'acme/widgets': [] },
       queued: [queuedJob({ id: 55 }), queuedJob({ id: 56 })],
     });
@@ -275,6 +289,93 @@ describe('reconcile adopt', () => {
     });
     await createReconcile(deps)(NOW);
     expect(started).toEqual([58, 59, 60]);
+  });
+
+  test('starts a fresh, uniquely named VM for a job whose trigger VM another job took', async () => {
+    // Job 56's trigger VM runbox-56 is busy running an older job, so job 56 is still queued with
+    // no VM of its own. Reconcile must start exactly one VM for it, under a suffixed name so it
+    // never collides with the busy runbox-56.
+    const { started, startedNames, deps } = setup({
+      vms: [
+        vm({
+          id: 'vm-56',
+          name: 'runbox-56',
+          metadata: {
+            runbox: '1',
+            job_id: '56',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-56', busy: true }] },
+      queued: [queuedJob({ id: 56 })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([56]);
+    expect(startedNames).toHaveLength(1);
+    expect(startedNames[0]).toMatch(/^runbox-56-.+$/);
+    expect(summary.started).toBe(1);
+  });
+
+  test('a booting trigger VM still covers its queued job', async () => {
+    const { started, deps } = setup({
+      vms: [
+        vm({
+          id: 'vm-56',
+          name: 'runbox-56',
+          metadata: {
+            runbox: '1',
+            job_id: '56',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
+      // No runner registered yet, but the VM is young, so it is still booting: it covers job 56.
+      runners: { 'acme/widgets': [] },
+      queued: [queuedJob({ id: 56 })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([]);
+    expect(summary.started).toBe(0);
+  });
+
+  test('starts exactly the deficit across several queued jobs', async () => {
+    const { started, deps } = setup({
+      vms: [
+        vm({
+          id: 'vm-90',
+          name: 'runbox-90',
+          metadata: {
+            runbox: '1',
+            job_id: '90',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: false }] },
+      queued: [
+        queuedJob({ id: 55, createdAt: NOW - 3 * MINUTE }),
+        queuedJob({ id: 56, createdAt: NOW - 2 * MINUTE }),
+        queuedJob({ id: 57, createdAt: NOW - 1 * MINUTE }),
+        queuedJob({ id: 58, createdAt: NOW }),
+      ],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    // One available VM covers one of four queued jobs; the three oldest get a VM.
+    expect(started).toEqual([55, 56, 57]);
+    expect(summary.started).toBe(3);
   });
 });
 
