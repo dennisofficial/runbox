@@ -118,7 +118,7 @@ bun run build     # next build
 bun run smoke     # live Agent37 check; needs AGENT37_API_KEY and RUNBOX_TEMPLATE, creates and deletes one VM
 ```
 
-`bun run smoke` creates `runbox-smoke-<timestamp>`, reads its metadata back through the list call, proves docker, checks `unzip`, `jq` and the pre-installed runner at `/opt/actions-runner`, prints timings, and deletes the VM in a `finally` block.
+`bun run smoke` creates `runbox-smoke-<timestamp>`, reads its metadata back through the list call, proves docker, checks `unzip`, `zstd`, `jq` and the pre-installed runner at `/opt/actions-runner`, prints timings, and deletes the VM in a `finally` block.
 
 ## Layout
 
