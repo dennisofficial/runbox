@@ -2,7 +2,7 @@
 # PID 1 for a runbox VM. Agent37 gives the VM no init system and stops the instance when its main
 # process exits, so this script starts dockerd against the persistent disk and then stays alive.
 # Docker's data root lives under $HOME because the writable root is an overlay, which cannot hold
-# pulled images. The runner image is already at /opt/actions-runner; bootstrap.sh starts it.
+# pulled images. The runner image is already at /home/runner; bootstrap.sh starts it.
 set -u
 
 DATA_ROOT="${HOME:-/root}/docker"

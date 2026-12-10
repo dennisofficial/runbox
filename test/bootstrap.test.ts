@@ -14,4 +14,8 @@ describe('bootstrap script', () => {
     expect(BOOTSTRAP_SCRIPT).toContain('sha256sum -c -');
     expect(BOOTSTRAP_SCRIPT).toContain('2.338.2');
   });
+
+  test('uses the official runner image path /home/runner', () => {
+    expect(BOOTSTRAP_SCRIPT).toContain('PREBUILT_RUNNER="/home/runner"');
+  });
 });
