@@ -47,9 +47,27 @@ Treat the runner as ephemeral and untrusted. Do not put the Agent37 key, the Git
 2. Register a GitHub App and install it on the repositories that need runners. Set the App id and private key as `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`.
    - Permissions: **Administration: read and write** (JIT runner registration), **Actions: read** (job status and queued jobs), **Metadata: read**.
    - Webhook event: **Workflow job** (`workflow_job`). Webhook URL: `https://<deployment>/api/github/webhook`. Set `GITHUB_WEBHOOK_SECRET` to the App's webhook secret.
-3. Set `AGENT37_API_KEY` to the company's Agent37 workspace key.
+3. Set `AGENT37_API_KEY` to the company's Agent37 workspace key. Set `RUNBOX_TEMPLATE` to the Agent37 template built from the runner image (see [Runner image and template](#runner-image-and-template)).
 4. Add a Vercel cron for `GET /api/cron/reconcile` every minute (already in `vercel.json`). Set `CRON_SECRET`; Vercel sends it as the bearer token.
 5. In a workflow, use `runs-on: runbox`.
+
+## Runner image and template
+
+VMs boot from an Agent37 template built from `image/`. The image carries the apt command-line tools an `ubuntu-24.04` job expects, Docker (Engine, Compose, buildx), git, git-lfs, gh, and the GitHub runner pre-installed at `/opt/actions-runner`. A `runner` user has passwordless sudo and the docker group. Language toolchains are not baked in; jobs install them with setup actions.
+
+`.github/workflows/image.yml` builds `image/` and pushes `ghcr.io/dennisofficial/runbox-runner` (`sha-<short>` and `latest`) on a push to `main` that touches `image/**`, or on `workflow_dispatch`. The workflow needs no Agent37 key.
+
+The deployment pins the image by digest in one place, `src/runner/image.ts` (`RUNNER_IMAGE`). A new image lands as a PR that updates that digest.
+
+The template is kept in step with that digest automatically. `scripts/ensure-template.ts` runs at the start of `build`, before `next build`: it reads the template, creates it when missing, patches it when its image differs from `RUNNER_IMAGE`, and reads it back. A failure fails the build, so a deploy never goes live with a template it could not set. It needs `RUNBOX_TEMPLATE` and `AGENT37_API_KEY` at build time; when `AGENT37_API_KEY` is absent (repo CI, a local build without secrets) it skips with one log line. If a VM create later fails because the template is missing, the controller runs the same ensure once and retries the create once.
+
+Run it by hand for a first setup:
+
+```bash
+AGENT37_API_KEY=... RUNBOX_TEMPLATE=runbox-ubuntu bun run ensure-template
+```
+
+Set `RUNBOX_TEMPLATE` to that template name in the deployment. A stock template also works (the VM then downloads the runner), but the image removes the ~34 s download from each cold start and supplies tools such as `unzip` that a job expects at the command line.
 
 ## Register the GitHub App
 
@@ -76,6 +94,7 @@ Every value is required. There are no defaults: a missing value is a startup err
 | `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)             |
 | `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                       |
 | `AGENT37_API_KEY`           | Agent37 workspace API key                                    |
+| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image)        |
 | `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                  |
 | `RUNBOX_ALLOW_PUBLIC_REPOS` | `true` or `false`: may jobs from public repositories run     |
 | `CRON_SECRET`               | Bearer token that Vercel cron sends to `/api/cron/reconcile` |
@@ -88,22 +107,26 @@ bun test          # bun:test, no network
 bunx tsc --noEmit
 bun run lint      # biome check .
 bun run build     # next build
-bun run smoke     # live Agent37 check; needs AGENT37_API_KEY, creates and deletes one VM
+bun run smoke     # live Agent37 check; needs AGENT37_API_KEY and RUNBOX_TEMPLATE, creates and deletes one VM
 ```
 
-`bun run smoke` creates `runbox-smoke-<timestamp>`, reads its metadata back through the list call, proves docker, downloads and verifies the pinned runner release, prints timings, and deletes the VM in a `finally` block.
+`bun run smoke` creates `runbox-smoke-<timestamp>`, reads its metadata back through the list call, proves docker, checks `unzip`, `jq` and the pre-installed runner at `/opt/actions-runner`, prints timings, and deletes the VM in a `finally` block.
 
 ## Layout
 
-| Path                             | Contents                                              |
-| -------------------------------- | ----------------------------------------------------- |
-| `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure          |
-| `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                    |
-| `src/agent37/client.ts`          | Agent37 control-plane client                          |
-| `src/github/app.ts`              | webhook verify, installation tokens, JIT, job status  |
-| `src/register/manifest.ts`       | App manifest and register env, pure                   |
-| `scripts/register-app.ts`        | one-shot GitHub App manifest flow server              |
-| `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy) |
-| `src/service/on-workflow-job.ts` | queued / completed orchestration                      |
-| `src/service/reconcile.ts`       | cron orchestration                                    |
-| `app/api/**`                     | webhook and cron routes                               |
+| Path                             | Contents                                                |
+| -------------------------------- | ------------------------------------------------------- |
+| `src/core/label.ts`              | `parseRunsOn`: labels to a runner spec, pure            |
+| `src/core/decide.ts`             | `decideQueued`, `decideReap`, pure                      |
+| `src/agent37/client.ts`          | Agent37 control-plane client                            |
+| `src/github/app.ts`              | webhook verify, installation tokens, JIT, job status    |
+| `src/register/manifest.ts`       | App manifest and register env, pure                     |
+| `scripts/register-app.ts`        | one-shot GitHub App manifest flow server                |
+| `src/runner/bootstrap.sh`        | the script exec'd in the VM (and `bootstrap.ts` copy)   |
+| `image/`                         | Dockerfile, entrypoint and docker shim for the VM image |
+| `src/runner/image.ts`            | the pinned runner image digest (`RUNNER_IMAGE`)         |
+| `src/core/template.ts`           | `decideTemplate`, pure                                  |
+| `scripts/ensure-template.ts`     | sync the Agent37 template to the pinned image           |
+| `src/service/on-workflow-job.ts` | queued / completed orchestration                        |
+| `src/service/reconcile.ts`       | cron orchestration                                      |
+| `app/api/**`                     | webhook and cron routes                                 |

@@ -5,13 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "bun scripts/ensure-template.ts && next build",
     "start": "next start",
     "lint": "biome check .",
     "format": "biome format --write .",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "register-app": "bun scripts/register-app.ts",
+    "ensure-template": "bun scripts/ensure-template.ts",
     "smoke": "bun scripts/smoke-live.ts"
   },
   "dependencies": {

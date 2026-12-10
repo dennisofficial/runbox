@@ -32,6 +32,15 @@ const fakeAgent37 = (): FakeAgent37 => {
     async listVms({ prefix }) {
       return vms.filter((vm) => vm.name.startsWith(prefix));
     },
+    async getTemplate() {
+      return null;
+    },
+    async createTemplate() {
+      throw new Error('createTemplate is not used by the controller');
+    },
+    async updateTemplate() {
+      throw new Error('updateTemplate is not used by the controller');
+    },
   };
 };
 
@@ -49,6 +58,7 @@ const setup = (
     allowPublicRepos: false,
     ...options.settings,
   };
+  const ensureCalls: string[] = [];
   const deps: ControllerDeps = {
     github: {
       async generateJitConfig(input) {
@@ -62,9 +72,12 @@ const setup = (
     agent37,
     settings,
     bootstrapScript: '#!/usr/bin/env bash\necho hi\n',
+    ensureTemplate: async () => {
+      ensureCalls.push('ensure');
+    },
     now: () => 1_000_000,
   };
-  return { agent37, jitCalls, deps };
+  return { agent37, jitCalls, ensureCalls, deps };
 };
 
 const queuedEvent = {
@@ -121,6 +134,43 @@ describe('handleQueued', () => {
       kind: 'already-started',
       vmName: 'runbox-42',
     });
+  });
+
+  test('heals a missing template: ensures once, then retries the create once', async () => {
+    const agent37 = fakeAgent37();
+    const realCreate = agent37.createVm.bind(agent37);
+    let attempts = 0;
+    agent37.createVm = async (input) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Agent37Error('agent37 create runbox-42 -> 400 unknown template', 400);
+      }
+      return realCreate(input);
+    };
+    const { deps, ensureCalls } = setup({ agent37 });
+
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'started',
+      vmName: 'runbox-42',
+      spec: { cpu: 4, mem: 8, disk: 30 },
+    });
+    expect(ensureCalls).toHaveLength(1);
+    expect(attempts).toBe(2);
+    expect(agent37.created).toHaveLength(1);
+  });
+
+  test('gives up after one heal when the retry still fails', async () => {
+    const agent37 = fakeAgent37();
+    let attempts = 0;
+    agent37.createVm = async () => {
+      attempts += 1;
+      throw new Agent37Error('agent37 create runbox-42 -> 400', 400);
+    };
+    const { deps, ensureCalls } = setup({ agent37 });
+
+    await expect(handleQueued(deps, queuedEvent)).rejects.toBeInstanceOf(Agent37Error);
+    expect(ensureCalls).toHaveLength(1);
+    expect(attempts).toBe(2);
   });
 
   test('skips a public repo without creating a VM', async () => {

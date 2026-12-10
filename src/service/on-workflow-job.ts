@@ -31,6 +31,8 @@ export type ControllerDeps = {
   agent37: Agent37Port;
   settings: ControllerSettings;
   bootstrapScript: string;
+  /** Re-syncs the Agent37 runner template with the pinned image; used once to heal a missing template. */
+  ensureTemplate(): Promise<void>;
   now(): number;
 };
 
@@ -99,21 +101,34 @@ export async function handleQueued(
     labels: event.job.labels,
   });
 
-  let vm: Agent37Vm;
-  try {
-    vm = await deps.agent37.createVm({
+  const createVm = () =>
+    deps.agent37.createVm({
       name: vmName,
       spec,
       env: { RUNBOX_JIT: jit, RUNBOX_JOB_ID: String(event.job.id) },
       metadata: metadataFor(event.job.id, event.repo, event.installationId),
       idempotencyKey: vmName,
     });
+
+  let vm: Agent37Vm;
+  try {
+    vm = await createVm();
   } catch (error) {
     // A replayed create for the same job is not an error: the first attempt already started it.
     if (error instanceof Agent37Error && error.status === 409) {
       return { kind: 'already-started', vmName };
     }
-    throw error;
+    // A missing or stale template is healed once here, then the create is retried once.
+    if (!(error instanceof Agent37Error)) throw error;
+    await deps.ensureTemplate();
+    try {
+      vm = await createVm();
+    } catch (retryError) {
+      if (retryError instanceof Agent37Error && retryError.status === 409) {
+        return { kind: 'already-started', vmName };
+      }
+      throw retryError;
+    }
   }
 
   const encoded = Buffer.from(deps.bootstrapScript, 'utf8').toString('base64');
