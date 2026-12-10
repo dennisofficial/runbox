@@ -25,7 +25,11 @@ export type Agent37Port = {
     metadata: Record<string, string>;
     idempotencyKey: string;
   }): Promise<Agent37Vm>;
-  exec(id: string, command: string): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  exec(
+    id: string,
+    command: string,
+    options?: { timeoutMs?: number },
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   deleteVm(id: string): Promise<void>;
   /** Starts a stopped VM. Returns once the API has accepted the start (the VM may still boot). */
   startVm(id: string): Promise<void>;
@@ -152,6 +156,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     body?: unknown,
     headers: Record<string, string> = {},
     retry: (status: number) => boolean = RETRYABLE,
+    signal?: AbortSignal,
   ): Promise<Response> => {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -164,12 +169,13 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
             ...headers,
           },
           body: body === undefined ? undefined : JSON.stringify(body),
+          ...(signal === undefined ? {} : { signal }),
         });
         if (!retry(response.status) || attempt === maxAttempts) return response;
         lastError = new Error(`agent37 ${method} ${path} -> ${response.status}`);
       } catch (error) {
         lastError = error;
-        if (attempt === maxAttempts) throw error;
+        if (signal?.aborted || attempt === maxAttempts) throw error;
       }
       await sleep(500 * 2 ** (attempt - 1));
     }
@@ -208,8 +214,22 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
       return toVm(instanceSchema.parse(await response.json()), name);
     },
 
-    async exec(id, command) {
-      const response = await request('POST', `/instances/${id}/exec`, { command });
+    async exec(id, command, options) {
+      // A bounded exec lets a claim abandon a VM that never answers instead of hanging on it.
+      const seconds =
+        options?.timeoutMs === undefined
+          ? undefined
+          : Math.max(1, Math.ceil(options.timeoutMs / 1000));
+      const signal =
+        options?.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+      const response = await request(
+        'POST',
+        `/instances/${id}/exec`,
+        seconds === undefined ? { command } : { command, timeout: seconds },
+        {},
+        () => false,
+        signal,
+      );
       if (!response.ok) {
         throw new Agent37Error(
           `agent37 exec ${id} -> ${response.status} ${await response.text()}`,

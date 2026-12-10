@@ -2,7 +2,13 @@ import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/clien
 import { decideQueued } from '../core/decide';
 import { canonicalLabel, type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
-import { claimProbe, MAX_CLAIM_ATTEMPTS, type PoolEntry, pickClaimable } from '../core/pool';
+import {
+  CLAIM_DOCKER_TIMEOUT_MS,
+  claimProbe,
+  MAX_CLAIM_ATTEMPTS,
+  type PoolEntry,
+  pickClaimable,
+} from '../core/pool';
 import { ownedVms } from '../core/scope';
 import { isPoolVm, toPoolVm } from './pool';
 
@@ -122,9 +128,13 @@ async function waitForDocker(deps: ControllerDeps, id: string): Promise<boolean>
     let ready = false;
     try {
       ready =
-        (await deps.agent37.exec(id, 'docker info --format {{.ServerVersion}}')).exitCode === 0;
+        (
+          await deps.agent37.exec(id, 'docker info --format {{.ServerVersion}}', {
+            timeoutMs: CLAIM_DOCKER_TIMEOUT_MS,
+          })
+        ).exitCode === 0;
     } catch {
-      // The VM is still booting; exec is not ready yet.
+      // The VM is still booting, or the probe hit its own deadline; either way not ready yet.
     }
     const decision = claimProbe({ ready, elapsedMs: deps.now() - started });
     if (decision === 'ready') return true;

@@ -112,4 +112,25 @@ describe('pool lifecycle calls', () => {
     await ok.updateMetadata('vm-1', { state: 'claimed' });
     expect(body).toEqual({ metadata: { state: 'claimed' } });
   });
+
+  test('exec sends the deadline in seconds so a hung probe cannot outlive it', async () => {
+    let body: { command?: string; timeout?: number } = {};
+    const ok = client(async (_url, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response('{"exit_code":0,"stdout":""}', { status: 200 });
+    });
+    await ok.exec('vm-1', 'true', { timeoutMs: 10_000 });
+    expect(body.timeout).toBe(10);
+    expect(body.command).toBe('true');
+  });
+
+  test('exec omits the timeout when none is given', async () => {
+    let body: { command?: string; timeout?: number } = {};
+    const ok = client(async (_url, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response('{"exit_code":0,"stdout":""}', { status: 200 });
+    });
+    await ok.exec('vm-1', 'true');
+    expect(body.timeout).toBeUndefined();
+  });
 });
