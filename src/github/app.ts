@@ -40,6 +40,13 @@ export type GithubPort = {
     jobId: number;
   }): Promise<JobLifecycle>;
   listInstallations(): Promise<number[]>;
+  describeApp(): Promise<AppStatus>;
+};
+
+export type AppStatus = {
+  slug: string;
+  owner: string;
+  installations: Array<{ id: number; account: string; repositorySelection: string }>;
 };
 
 export type WebhookVerifier = GithubPort['verifyWebhook'];
@@ -88,6 +95,16 @@ const jobDetailSchema = z.object({
 });
 
 const installationsSchema = z.array(z.object({ id: z.number() }));
+
+const appSchema = z.object({ slug: z.string(), owner: z.object({ login: z.string() }) });
+
+const installationDetailsSchema = z.array(
+  z.object({
+    id: z.number(),
+    account: z.object({ login: z.string() }).nullable(),
+    repository_selection: z.string(),
+  }),
+);
 
 const runSchema = z.object({
   head_repository: z.object({ full_name: z.string() }).nullish(),
@@ -197,6 +214,23 @@ export function createGithubApp(input: {
     async listInstallations() {
       const response = await app.octokit.request('GET /app/installations', { per_page: 100 });
       return installationsSchema.parse(response.data).map((installation) => installation.id);
+    },
+
+    async describeApp() {
+      const appResponse = await app.octokit.request('GET /app');
+      const installationsResponse = await app.octokit.request('GET /app/installations', {
+        per_page: 100,
+      });
+      const details = appSchema.parse(appResponse.data);
+      return {
+        slug: details.slug,
+        owner: details.owner.login,
+        installations: installationDetailsSchema.parse(installationsResponse.data).map((row) => ({
+          id: row.id,
+          account: row.account?.login ?? 'unknown',
+          repositorySelection: row.repository_selection,
+        })),
+      };
     },
   };
 }
