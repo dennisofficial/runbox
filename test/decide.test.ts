@@ -202,19 +202,18 @@ describe('decideAdopt', () => {
     repo,
     label,
   });
-  const vm = (
-    name: string,
-    available: boolean,
-    label = 'runbox',
-    repo = 'acme/widgets',
-    jobId?: number,
-  ): VmSupply => ({
-    repo,
-    label,
-    name,
-    available,
-    jobId,
+  const vm = (overrides: Partial<VmSupply> & { name: string }): VmSupply => ({
+    repo: 'acme/widgets',
+    label: 'runbox',
+    available: true,
+    jobId: null,
+    booting: false,
+    ...overrides,
   });
+  const idleRunner = (name: string, overrides: Partial<VmSupply> = {}): VmSupply =>
+    vm({ name, available: true, booting: false, ...overrides });
+  const bootingVm = (jobId: number, overrides: Partial<VmSupply> = {}): VmSupply =>
+    vm({ name: `runbox-${jobId}`, available: true, booting: true, jobId, ...overrides });
 
   test('starts every queued job when there is no supply', () => {
     expect(decideAdopt({ queued: [queued(1), queued(2)], supply: [] })).toEqual([1, 2]);
@@ -224,7 +223,7 @@ describe('decideAdopt', () => {
     expect(
       decideAdopt({
         queued: [queued(1), queued(2), queued(3)],
-        supply: [vm('runbox-90', true)],
+        supply: [idleRunner('runbox-90')],
       }),
     ).toEqual([1, 2]);
   });
@@ -233,26 +232,68 @@ describe('decideAdopt', () => {
     expect(
       decideAdopt({
         queued: [queued(1)],
-        supply: [vm('runbox-90', true)],
+        supply: [idleRunner('runbox-90')],
       }),
     ).toEqual([]);
   });
 
   test('does not start a job that already has its booting trigger VM', () => {
-    // Job 1's trigger VM (runbox-1) is booting, so it covers job 1; job 2 needs a VM.
+    // Job 1's booting VM (runbox-1) covers job 1; job 2 needs a VM.
     expect(
       decideAdopt({
         queued: [queued(1), queued(2)],
-        supply: [vm('runbox-1', true, 'runbox', 'acme/widgets', 1)],
+        supply: [bootingVm(1)],
       }),
     ).toEqual([2]);
+  });
+
+  test('a booting VM for job A does not cover queued job B', () => {
+    // GitHub can hand A's JIT runner to B, so A's runner-less VM is not general supply.
+    expect(
+      decideAdopt({
+        queued: [queued(2)],
+        supply: [bootingVm(1)],
+      }),
+    ).toEqual([2]);
+  });
+
+  test('a booting VM for job B covers B', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(2)],
+        supply: [bootingVm(2)],
+      }),
+    ).toEqual([]);
+  });
+
+  test('an idle registered runner covers any queued job in its group', () => {
+    // Its runner registered and went idle, so it can take any matching queued job.
+    expect(
+      decideAdopt({
+        queued: [queued(2)],
+        supply: [idleRunner('runbox-1', { jobId: 1 })],
+      }),
+    ).toEqual([]);
+  });
+
+  test('reproduces the cross-assignment incident: the phantom VM does not hide job B', () => {
+    // A's VM never registered a runner; B's runner was given to A, and B's VM was reaped, so B
+    // is queued with only A's runner-less VM left. It must not cover B.
+    const jobA = 149381206878;
+    const jobB = 149381991241;
+    expect(
+      decideAdopt({
+        queued: [queued(jobB)],
+        supply: [bootingVm(jobA)],
+      }),
+    ).toEqual([jobB]);
   });
 
   test('ignores busy supply', () => {
     expect(
       decideAdopt({
         queued: [queued(1)],
-        supply: [vm('runbox-90', false)],
+        supply: [vm({ name: 'runbox-90', available: false })],
       }),
     ).toEqual([1]);
   });
@@ -261,7 +302,7 @@ describe('decideAdopt', () => {
     expect(
       decideAdopt({
         queued: [queued(1, 'runbox', 'acme/widgets'), queued(2, 'runbox/cpu=8', 'acme/widgets')],
-        supply: [vm('runbox-90', true, 'runbox', 'acme/widgets')],
+        supply: [idleRunner('runbox-90', { label: 'runbox', repo: 'acme/widgets' })],
       }),
     ).toEqual([2]);
   });
@@ -271,7 +312,7 @@ describe('decideAdopt', () => {
     expect(
       decideAdopt({
         queued: [queued(7)],
-        supply: [vm('runbox-7', false, 'runbox', 'acme/widgets', 7)],
+        supply: [vm({ name: 'runbox-7', available: false, jobId: 7 })],
       }),
     ).toEqual([7]);
   });
@@ -280,7 +321,7 @@ describe('decideAdopt', () => {
     expect(
       decideAdopt({
         queued: [queued(1), queued(2), queued(3), queued(4), queued(5)],
-        supply: [vm('runbox-90', true), vm('runbox-91', true)],
+        supply: [idleRunner('runbox-90'), idleRunner('runbox-91')],
       }),
     ).toEqual([1, 2, 3]);
   });

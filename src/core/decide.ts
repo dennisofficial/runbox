@@ -127,55 +127,79 @@ export type QueuedMatch = {
   label: string;
 };
 
-/** A runbox VM and whether it can take a queued job now (idle runner, or still booting). */
+/**
+ * A runbox VM and whether it can take a queued job now (idle runner, or still booting).
+ * `jobId` is the job the VM was created for, from its metadata or its name, or null when neither
+ * yields one. `booting` means no runner has registered yet: GitHub hands a JIT runner to any
+ * matching queued job, so such a VM can only serve the job it was created for.
+ */
 export type VmSupply = {
   repo: string;
   label: string;
   name: string;
   available: boolean;
-  /** The queued job whose trigger VM this is, when the VM was created for a queued job. */
-  jobId?: number;
+  jobId: number | null;
+  booting: boolean;
 };
 
 /**
  * Adoption keeps supply in step with demand. For each repo and label, start a VM only for the
- * deficit of queued jobs over the available VMs (an idle runner, or one still booting within the
- * grace window), so a backlog does not create one VM per job.
+ * queued jobs not covered by the VMs already in flight, so a backlog does not create one VM per
+ * job. A booting VM (no runner yet) covers only the job it was created for: a JIT runner is not
+ * bound to its job, so it can be consumed by any matching queued job and must not count as general
+ * supply. An idle registered runner can take any queued job in its group.
  *
- * A job counts as covered only when an available VM carries its id. A busy trigger VM does not
- * cover its job: GitHub may have given that VM to an older job, leaving the job that named it
- * without a VM. Counting by id, not by the VM name, lets the same VM cover the job it actually
- * runs and asks for a fresh VM for the job that lost out.
+ * A queued job is skipped only when a live VM *for that job* (`jobId === job.id`) is available for
+ * it. A live VM named for it that is busy running another job does not count: GitHub gave that
+ * job's runner away, and this is the backstop when the in_progress webhook that starts a fresh VM
+ * never arrived.
  */
 export function decideAdopt(input: { queued: QueuedMatch[]; supply: VmSupply[] }): number[] {
-  const availableByGroup = new Map<string, { count: number; covered: Set<number> }>();
+  type Group = {
+    jobs: QueuedMatch[];
+    bootingJobIds: Set<number>;
+    idle: number;
+    availableJobIds: Set<number>;
+  };
+  const groups = new Map<string, Group>();
+  const groupFor = (key: string): Group => {
+    const existing = groups.get(key);
+    if (existing !== undefined) return existing;
+    const created: Group = {
+      jobs: [],
+      bootingJobIds: new Set(),
+      idle: 0,
+      availableJobIds: new Set(),
+    };
+    groups.set(key, created);
+    return created;
+  };
+
+  for (const job of input.queued) {
+    groupFor(`${job.repo}\n${job.label}`).jobs.push(job);
+  }
   for (const vm of input.supply) {
     if (!vm.available) continue;
-    const key = `${vm.repo}\n${vm.label}`;
-    const entry = availableByGroup.get(key) ?? { count: 0, covered: new Set<number>() };
-    entry.count += 1;
-    if (vm.jobId !== undefined) entry.covered.add(vm.jobId);
-    availableByGroup.set(key, entry);
-  }
-
-  const groups = new Map<string, QueuedMatch[]>();
-  for (const job of input.queued) {
-    const key = `${job.repo}\n${job.label}`;
-    const list = groups.get(key) ?? [];
-    list.push(job);
-    groups.set(key, list);
+    const group = groupFor(`${vm.repo}\n${vm.label}`);
+    if (vm.jobId !== null) group.availableJobIds.add(vm.jobId);
+    if (vm.booting) {
+      if (vm.jobId !== null) group.bootingJobIds.add(vm.jobId);
+    } else {
+      group.idle += 1;
+    }
   }
 
   const toStart: number[] = [];
-  for (const [key, jobs] of groups) {
-    const supply = availableByGroup.get(key);
-    const available = supply?.count ?? 0;
-    const deficit = Math.max(0, jobs.length - available);
+  for (const group of groups.values()) {
+    if (group.jobs.length === 0) continue;
+    // A booting VM covers only its own job; the idle runners then cover any remaining job.
+    const bootingCovered = group.jobs.filter((job) => group.bootingJobIds.has(job.id)).length;
+    const remaining = group.jobs.length - bootingCovered;
+    const covered = bootingCovered + Math.min(group.idle, remaining);
+    const deficit = Math.max(0, group.jobs.length - covered);
     if (deficit === 0) continue;
-    // Jobs an available VM already covers are not started again; their VM is part of the supply.
-    const covered = supply?.covered ?? new Set<number>();
-    const candidates = jobs.filter((job) => !covered.has(job.id));
-    for (const job of candidates.slice(0, deficit)) toStart.push(job.id);
+    const needVm = group.jobs.filter((job) => !group.availableJobIds.has(job.id));
+    for (const job of needVm.slice(0, deficit)) toStart.push(job.id);
   }
   return toStart;
 }

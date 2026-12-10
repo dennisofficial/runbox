@@ -377,6 +377,63 @@ describe('reconcile adopt', () => {
     expect(started).toEqual([55, 56, 57]);
     expect(summary.started).toBe(3);
   });
+
+  test('a booting VM for another job does not cover a queued job', async () => {
+    // A's VM never registered a runner; B is queued. A's phantom must not hide B's need.
+    const jobA = 149381206878;
+    const jobB = 149381991241;
+    const { started, deps } = setup({
+      vms: [
+        vm({
+          id: `vm-${jobA}`,
+          name: `runbox-${jobA}`,
+          createdAt: NOW - 2 * MINUTE,
+          metadata: {
+            runbox: '1',
+            job_id: String(jobA),
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [] },
+      queued: [queuedJob({ id: jobB })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([jobB]);
+    expect(summary.started).toBe(1);
+  });
+
+  test('does not double-start a job whose displaced VM is already booting', async () => {
+    // Job B's adopted VM runbox-B-<suffix> is booting; it covers B, so reconcile starts nothing.
+    const jobB = 149381991241;
+    const { started, deps } = setup({
+      vms: [
+        vm({
+          id: `vm-${jobB}-displaced`,
+          name: `runbox-${jobB}-deadbeef`,
+          createdAt: NOW - 2 * MINUTE,
+          metadata: {
+            runbox: '1',
+            job_id: String(jobB),
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [] },
+      queued: [queuedJob({ id: jobB })],
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([]);
+    expect(summary.started).toBe(0);
+  });
 });
 
 describe('reconcile scoping', () => {

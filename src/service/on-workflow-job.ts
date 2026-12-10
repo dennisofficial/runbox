@@ -4,6 +4,7 @@ import { parseRunsOn, type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
 import { ownedVms } from '../core/scope';
 import { chooseVmType, type VmType } from '../core/vm-type';
+import type { GithubJobDetail } from '../github/app';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
 
@@ -38,6 +39,12 @@ export type ControllerDeps = {
       /** The run's head repository from the webhook payload, used if the API lookup fails. */
       headRepoFullName?: string | null;
     }): Promise<boolean | null>;
+    getJob(input: {
+      installationId: number;
+      owner: string;
+      repo: string;
+      jobId: number;
+    }): Promise<GithubJobDetail>;
   };
   agent37: Agent37Port;
   settings: ControllerSettings;
@@ -72,6 +79,17 @@ export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'max-vms' | 'fo
  */
 export const vmNameFor = (jobId: number, suffix?: string): string =>
   suffix === undefined ? `${RUNBOX_VM_PREFIX}${jobId}` : `${RUNBOX_VM_PREFIX}${jobId}-${suffix}`;
+
+/**
+ * The job a runbox VM/runner name refers to. Accepts `runbox-<id>` and `runbox-<id>-<suffix>` for
+ * any lowercase alphanumeric suffix (both reconcile's random suffix and the webhook's `displaced`).
+ * Null for any name that is not a runbox VM or has no numeric job id.
+ */
+export const jobIdFromVmName = (name: string): number | null => {
+  if (!name.startsWith(RUNBOX_VM_PREFIX)) return null;
+  const match = /^(\d+)(?:-[a-z0-9]+)?$/.exec(name.slice(RUNBOX_VM_PREFIX.length));
+  return match === null ? null : Number(match[1]);
+};
 
 /** One log line per deferral, so a full quota or region shows in the deployment logs. */
 const defer = (jobId: number, reason: DeferReason): QueuedResult => {
@@ -243,10 +261,78 @@ export async function handleQueued(
     timeoutMs: BOOTSTRAP_TIMEOUT_MS,
   });
   if (script.exitCode !== 0) {
+    console.error(
+      `runbox: bootstrap failed job=${event.job.id} vm=${vmName}: ${script.stderr.slice(0, 500)}`,
+    );
     throw new Error(`bootstrap failed for ${vmName}: ${script.stderr.slice(0, 500)}`);
   }
 
   return { kind: 'started', vmName, spec };
+}
+
+export type InProgressEvent = {
+  installationId: number;
+  /** The job that is now running (the `workflow_job.id` of the in_progress event). */
+  jobId: number;
+  runnerName: string | null;
+  repo: string;
+  repoIsPublic: boolean;
+};
+
+export type InProgressResult =
+  | { kind: 'requeued'; result: QueuedResult }
+  | { kind: 'ignored'; reason: string };
+
+/**
+ * When a job starts on a VM named for another job, the older job whose VM that was lost its
+ * runner: GitHub hands a JIT runner to any matching queued job. If that displaced job is still
+ * queued, start a fresh VM for it under a distinct, deterministic name so a retried webhook is
+ * idempotent. Left to reconcile when that name is already the runner that displaced it.
+ */
+export async function handleInProgress(
+  deps: ControllerDeps,
+  event: InProgressEvent,
+): Promise<InProgressResult> {
+  const runnerName = event.runnerName;
+  if (runnerName === null || !runnerName.startsWith(RUNBOX_VM_PREFIX)) {
+    return { kind: 'ignored', reason: 'no-runbox-runner' };
+  }
+  const displacedId = jobIdFromVmName(runnerName);
+  if (displacedId === null) {
+    return { kind: 'ignored', reason: 'unparsable-runner' };
+  }
+  // The job is running on its own VM: nothing was displaced.
+  if (displacedId === event.jobId) {
+    return { kind: 'ignored', reason: 'runner-matches-job' };
+  }
+  const displacedName = vmNameFor(displacedId, 'displaced');
+  // The runner now running is itself the displaced VM we would start for the lost job, so that
+  // name is taken and starting it again would collide. Leave the job to reconcile instead.
+  if (runnerName === displacedName) {
+    return { kind: 'ignored', reason: 'displaced-vm-taken' };
+  }
+  const [owner = '', repoName = ''] = event.repo.split('/');
+  const job = await deps.github.getJob({
+    installationId: event.installationId,
+    owner,
+    repo: repoName,
+    jobId: displacedId,
+  });
+  if (job.status !== 'queued') {
+    return { kind: 'ignored', reason: 'displaced-job-not-queued' };
+  }
+  const result = await handleQueued(
+    deps,
+    {
+      installationId: event.installationId,
+      job: { id: job.id, labels: job.labels },
+      repo: event.repo,
+      repoIsPublic: event.repoIsPublic,
+      runId: job.runId,
+    },
+    { vmName: displacedName },
+  );
+  return { kind: 'requeued', result };
 }
 
 export type CompletedEvent = {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { loadEnv } from '@/env';
 import { createController } from '@/service/container';
-import { handleCompleted, handleQueued } from '@/service/on-workflow-job';
+import { handleCompleted, handleInProgress, handleQueued } from '@/service/on-workflow-job';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -62,6 +62,17 @@ export async function POST(request: Request): Promise<Response> {
       repoIsPublic: !payload.repository.private,
       runId: payload.workflow_job.run_id,
       headRepoFullName: payload.workflow_job.head_repository?.full_name ?? null,
+    });
+    return Response.json(result);
+  }
+
+  if (payload.action === 'in_progress') {
+    const result = await handleInProgress(controller.deps, {
+      installationId,
+      jobId: payload.workflow_job.id,
+      runnerName: payload.workflow_job.runner_name ?? null,
+      repo,
+      repoIsPublic: !payload.repository.private,
     });
     return Response.json(result);
   }

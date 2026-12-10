@@ -5,7 +5,9 @@ import {
   type ControllerDeps,
   type ControllerSettings,
   handleCompleted,
+  handleInProgress,
   handleQueued,
+  jobIdFromVmName,
 } from '../src/service/on-workflow-job';
 
 type Created = {
@@ -82,6 +84,9 @@ const setup = (
       },
       async isForkRun() {
         return options.forkRun ?? false;
+      },
+      async getJob({ jobId }) {
+        return { id: jobId, status: 'queued', labels: ['self-hosted', 'runbox'], runId: 777 };
       },
     },
     agent37,
@@ -424,6 +429,115 @@ describe('handleQueued', () => {
 
     expect(seen.forkDuringFirstList).toBe(true);
     expect(forkCalls).toBe(1);
+  });
+});
+
+describe('handleInProgress', () => {
+  const displacedEvent = {
+    installationId: 7,
+    jobId: 100,
+    runnerName: 'runbox-99',
+    repo: 'acme/widgets',
+    repoIsPublic: false,
+  };
+
+  test('re-queues a still-queued displaced job on a distinct VM', async () => {
+    // Job 99's own VM is real but now running job 100, so its runner name is taken.
+    const agent37 = fakeAgent37([
+      {
+        id: 'vm-runbox-99',
+        name: 'runbox-99',
+        status: 'running',
+        createdAt: 0,
+        metadata: { app_id: '123' },
+      },
+    ]);
+    const { deps } = setup({ agent37 });
+
+    const result = await handleInProgress(deps, displacedEvent);
+
+    expect(result).toEqual({
+      kind: 'requeued',
+      result: {
+        kind: 'started',
+        vmName: 'runbox-99-displaced',
+        spec: { cpu: 4, mem: 8, disk: 30 },
+      },
+    });
+    expect(agent37.created.map((vm) => vm.name)).toEqual(['runbox-99-displaced']);
+  });
+
+  test('is idempotent: a retried webhook does not create a second VM', async () => {
+    const { agent37, deps } = setup();
+    await handleInProgress(deps, displacedEvent);
+    const second = await handleInProgress(deps, displacedEvent);
+
+    expect(second).toEqual({
+      kind: 'requeued',
+      result: { kind: 'already-started', vmName: 'runbox-99-displaced' },
+    });
+    expect(agent37.created).toHaveLength(1);
+  });
+
+  test('does nothing when the runner name matches the running job', async () => {
+    const { agent37, deps } = setup();
+    const result = await handleInProgress(deps, { ...displacedEvent, runnerName: 'runbox-100' });
+    expect(result).toEqual({ kind: 'ignored', reason: 'runner-matches-job' });
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('does nothing when the displaced job already started or finished', async () => {
+    const { agent37, deps } = setup();
+    deps.github.getJob = async ({ jobId }) => ({
+      id: jobId,
+      status: 'in_progress',
+      labels: ['self-hosted', 'runbox'],
+      runId: 777,
+    });
+    const result = await handleInProgress(deps, displacedEvent);
+    expect(result).toEqual({ kind: 'ignored', reason: 'displaced-job-not-queued' });
+    expect(agent37.created).toHaveLength(0);
+  });
+
+  test('ignores a runner that is not a runbox VM or is not a job id', async () => {
+    const { deps } = setup();
+    expect(await handleInProgress(deps, { ...displacedEvent, runnerName: 'other' })).toEqual({
+      kind: 'ignored',
+      reason: 'no-runbox-runner',
+    });
+    expect(await handleInProgress(deps, { ...displacedEvent, runnerName: 'runbox-abc' })).toEqual({
+      kind: 'ignored',
+      reason: 'unparsable-runner',
+    });
+  });
+
+  test('leaves a job whose displaced VM name is already running to reconcile', async () => {
+    // Runner `runbox-99-displaced` (job 99's displaced VM) is now running job 100, so job 99 is
+    // queued again but its displaced VM name is taken: defer it to reconcile, start nothing.
+    const { agent37, deps } = setup();
+    const result = await handleInProgress(deps, {
+      ...displacedEvent,
+      jobId: 100,
+      runnerName: 'runbox-99-displaced',
+    });
+
+    expect(result).toEqual({ kind: 'ignored', reason: 'displaced-vm-taken' });
+    expect(agent37.created).toHaveLength(0);
+  });
+});
+
+describe('jobIdFromVmName', () => {
+  test('parses the base name, a random suffix, and the displaced suffix', () => {
+    expect(jobIdFromVmName('runbox-42')).toBe(42);
+    expect(jobIdFromVmName('runbox-42-ab12cd34')).toBe(42);
+    expect(jobIdFromVmName('runbox-42-displaced')).toBe(42);
+  });
+
+  test('is null for anything that is not a runbox VM with a numeric job id', () => {
+    expect(jobIdFromVmName('atlas-1')).toBeNull();
+    expect(jobIdFromVmName('runbox-')).toBeNull();
+    expect(jobIdFromVmName('runbox-abc')).toBeNull();
+    expect(jobIdFromVmName('runbox-1-displaced-2')).toBeNull();
   });
 });
 
