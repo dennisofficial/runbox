@@ -14,6 +14,7 @@ import { ownedVms } from '../core/scope';
 import type { GithubJob } from '../github/app';
 import {
   type ControllerSettings,
+  jobIdFromVmName,
   type QueuedResult,
   RUNBOX_VM_PREFIX,
   vmNameFor,
@@ -182,15 +183,20 @@ function buildSupply(vms: Agent37Vm[], runnersByRepo: RunnersByRepo, now: number
     if (repo === undefined || label === undefined) continue;
     const state = runnerStateFor({ vmName: vm.name, runners: runnersFor(vm, runnersByRepo) });
     const age = now - vm.createdAt;
-    const available =
-      state.kind === 'idle' || (state.kind === 'absent' && age <= NO_RUNNER_GRACE_MS);
-    const rawJobId = vm.metadata?.job_id;
-    const jobId =
-      rawJobId !== undefined && Number.isInteger(Number(rawJobId)) ? Number(rawJobId) : undefined;
-    supply.push({ repo, label, name: vm.name, available, jobId });
+    // No runner yet: still booting. It only covers its own job until a runner registers.
+    const booting = state.kind === 'absent';
+    const available = state.kind === 'idle' || (booting && age <= NO_RUNNER_GRACE_MS);
+    supply.push({ repo, label, name: vm.name, available, jobId: jobIdOf(vm), booting });
   }
   return supply;
 }
+
+/** The job a VM was made for: from its metadata, else parsed from its `runbox-<id>[-<suffix>]` name. */
+const jobIdOf = (vm: Agent37Vm): number | null => {
+  const raw = vm.metadata?.job_id;
+  if (raw !== undefined && Number.isInteger(Number(raw))) return Number(raw);
+  return jobIdFromVmName(vm.name);
+};
 
 /** A fresh suffix so an adopted VM never collides with the busy trigger VM named for its job. */
 const adoptSuffix = (): string => crypto.randomUUID().replaceAll('-', '').slice(0, 8);

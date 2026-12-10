@@ -23,6 +23,14 @@ export type GithubRunner = {
   busy: boolean;
 };
 
+/** One job, as the jobs API reports it: enough to re-queue a displaced job. */
+export type GithubJobDetail = {
+  id: number;
+  status: string;
+  labels: string[];
+  runId: number;
+};
+
 export type GithubPort = {
   verifyWebhook(input: {
     headers: Record<string, string | undefined>;
@@ -55,6 +63,12 @@ export type GithubPort = {
     repo: string;
     runnerId: number;
   }): Promise<void>;
+  getJob(input: {
+    installationId: number;
+    owner: string;
+    repo: string;
+    jobId: number;
+  }): Promise<GithubJobDetail>;
   listInstallations(): Promise<number[]>;
   describeApp(): Promise<AppStatus>;
 };
@@ -104,6 +118,13 @@ const jobSchema = z.object({
 
 const jobsSchema = z.object({
   jobs: z.array(jobSchema),
+});
+
+const jobDetailSchema = z.object({
+  id: z.number(),
+  status: z.string(),
+  labels: z.array(z.string()),
+  run_id: z.number(),
 });
 
 const runnersSchema = z.object({
@@ -316,6 +337,17 @@ export function createGithubApp(input: {
         if ((error as { status?: number }).status === 404) return;
         throw error;
       }
+    },
+
+    async getJob({ installationId, owner, repo, jobId }) {
+      const octokit = await octokitFor(installationId);
+      const response = await octokit.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}', {
+        owner,
+        repo,
+        job_id: jobId,
+      });
+      const job = jobDetailSchema.parse(response.data);
+      return { id: job.id, status: job.status, labels: job.labels, runId: job.run_id };
     },
 
     async listInstallations() {
