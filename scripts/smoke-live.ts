@@ -80,6 +80,24 @@ try {
     `tools    exit=${tools.exitCode} ${tools.stdout.trim().replace(/\n/g, ' | ')} at ${elapsed()}${tools.stderr.trim() === '' ? '' : ` stderr=${tools.stderr.trim().slice(0, 300)}`}`,
   );
   if (tools.exitCode !== 0) throw new Error(`image tool check failed: ${tools.stderr.trim()}`);
+
+  const network = await client.exec(
+    created.id,
+    `set -e
+docker network create runbox-smoke-net >/dev/null
+docker run --rm --network runbox-smoke-net hello-world >/dev/null
+docker run -d --name runbox-smoke-pg --network runbox-smoke-net -e POSTGRES_PASSWORD=runbox postgres:17-alpine >/dev/null
+for i in $(seq 1 60); do docker exec runbox-smoke-pg pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+docker exec runbox-smoke-pg pg_isready -U postgres
+docker rm -f runbox-smoke-pg >/dev/null
+docker network rm runbox-smoke-net >/dev/null
+echo network-ok`,
+  );
+  console.log(
+    `network  exit=${network.exitCode} ${network.stdout.trim().replace(/\n/g, ' | ')} at ${elapsed()}${network.stderr.trim() === '' ? '' : ` stderr=${network.stderr.trim().slice(0, 300)}`}`,
+  );
+  if (network.exitCode !== 0)
+    throw new Error(`docker network check failed: ${network.stderr.trim()}`);
 } finally {
   if (vmId !== null) {
     await client.deleteVm(vmId);

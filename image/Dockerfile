@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       acl aria2 binutils bison brotli libnss3-tools coreutils file findutils flex ftp haveged \
       lz4 m4 mediainfo netcat-openbsd net-tools p7zip-full parallel patchelf pigz pollinate rsync \
       shellcheck sphinxsearch sqlite3 ssh sshpass sudo systemd-coredump swig telnet time zip \
-      git git-lfs ca-certificates gnupg procps \
+      git git-lfs ca-certificates gnupg procps kmod iptables \
   && rm -rf /var/lib/apt/lists/*
 
 # The Docker Compose plugin, beside the buildx plugin the base already ships. The base has no
