@@ -553,7 +553,7 @@ describe('handleCompleted', () => {
       },
     });
 
-    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42', minutes: 5 });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42', minutes: 5, atLimit: false });
     expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
   });
 
@@ -571,7 +571,7 @@ describe('handleCompleted', () => {
       job: { startedAt: null, completedAt: null },
     });
 
-    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-43', minutes: 0 });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-43', minutes: 0, atLimit: false });
     expect((await agent37.listVms({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual([
       'runbox-42',
     ]);
@@ -595,7 +595,12 @@ describe('handleCompleted', () => {
       job: { startedAt: null, completedAt: null },
     });
 
-    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42-ab12cd34', minutes: 0 });
+    expect(result).toEqual({
+      kind: 'deleted',
+      vmName: 'runbox-42-ab12cd34',
+      minutes: 0,
+      atLimit: false,
+    });
     expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
   });
 
@@ -626,7 +631,23 @@ describe('handleCompleted', () => {
       runnerName: 'runbox-99',
       job: { startedAt: null, completedAt: null },
     });
-    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0 });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0, atLimit: false });
+  });
+
+  test('reports a freed slot when the live VMs were at the max-VMs limit', async () => {
+    const { deps } = setup({ settings: { maxVms: 2 } });
+    await handleQueued(deps, queuedEvent);
+    await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['self-hosted', 'runbox'] },
+    });
+
+    const result = await handleCompleted(deps, {
+      runnerName: 'runbox-43',
+      job: { startedAt: null, completedAt: null },
+    });
+
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-43', minutes: 0, atLimit: true });
   });
 
   test("does not delete another deployment's VM", async () => {

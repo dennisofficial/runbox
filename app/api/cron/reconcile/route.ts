@@ -3,6 +3,8 @@ import { createController } from '@/service/container';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+// One run repeats the adopt pass for up to 45 seconds while jobs wait for a free VM slot.
+export const maxDuration = 300;
 
 export async function GET(request: Request): Promise<Response> {
   const env = loadEnv();

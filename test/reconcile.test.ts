@@ -1,8 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import type { Agent37Port, Agent37Vm } from '../src/agent37/client';
 import type { GithubJob } from '../src/github/app';
-import type { ControllerSettings } from '../src/service/on-workflow-job';
-import { createReconcile, type ReconcileDeps } from '../src/service/reconcile';
+import { fillFreedSlot } from '../src/service/adopt';
+import type { ControllerSettings, QueuedResult } from '../src/service/on-workflow-job';
+import {
+  ADOPT_INTERVAL_MS,
+  ADOPT_PASSES,
+  createReconcile,
+  type ReconcileDeps,
+} from '../src/service/reconcile';
 
 const NOW = 1_800_000_000_000;
 const MINUTE = 60_000;
@@ -54,12 +60,18 @@ const setup = (options: {
   queued?: GithubJob[];
   deleteRunnerFails?: boolean;
   settings?: Partial<ControllerSettings>;
+  /** Runs on each wait between adopt passes, so a test can change the fleet in between. */
+  onSleep?: (ms: number) => void;
+  startResult?: (jobId: number) => Promise<QueuedResult>;
 }) => {
-  const agent37 = fakeAgent37(options.vms ?? []);
+  const fleet = options.vms ?? [];
+  const agent37 = fakeAgent37(fleet);
   const deletedRunners: Array<{ repo: string; runnerId: number }> = [];
   const runnerCalls: string[] = [];
   const started: number[] = [];
   const startedNames: string[] = [];
+  const sleeps: number[] = [];
+  let clock = NOW;
   const deps: ReconcileDeps = {
     github: {
       async listInstallations() {
@@ -88,13 +100,46 @@ const setup = (options: {
       perfShare: 0,
       ...options.settings,
     },
-    async startQueued(_installationId, job) {
+    async startQueued(installationId, job) {
       started.push(job.id);
       startedNames.push(job.vmName);
+      if (options.startResult !== undefined) return options.startResult(job.id);
+      // A started VM is live and booting on the next pass, as in Agent37.
+      fleet.push({
+        id: `vm-${job.vmName}`,
+        name: job.vmName,
+        status: 'running',
+        createdAt: clock,
+        metadata: {
+          runbox: '1',
+          job_id: String(job.id),
+          repo: job.repo,
+          installation_id: String(installationId),
+          label: 'runbox',
+          app_id: '123',
+        },
+      });
       return { kind: 'started', vmName: job.vmName, spec: { cpu: 4, mem: 8, disk: 30 } };
     },
+    now: () => clock,
+    async sleep(ms) {
+      sleeps.push(ms);
+      clock += ms;
+      options.onSleep?.(ms);
+    },
   };
-  return { agent37, deletedRunners, runnerCalls, started, startedNames, deps };
+  return {
+    agent37,
+    deletedRunners,
+    runnerCalls,
+    started,
+    startedNames,
+    sleeps,
+    deps,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
 };
 
 const vm = (overrides: Partial<Agent37Vm> = {}): Agent37Vm => ({
@@ -433,6 +478,180 @@ describe('reconcile adopt', () => {
 
     expect(started).toEqual([]);
     expect(summary.started).toBe(0);
+  });
+});
+
+describe('reconcile adopt within the free slots', () => {
+  const busyVm = (jobId: number): Agent37Vm =>
+    vm({
+      id: `vm-${jobId}`,
+      name: `runbox-${jobId}`,
+      metadata: {
+        runbox: '1',
+        job_id: String(jobId),
+        repo: 'acme/widgets',
+        installation_id: '7',
+        label: 'runbox',
+        app_id: '123',
+      },
+    });
+
+  test('starts no more jobs than the free slots, oldest first', async () => {
+    const { started, deps } = setup({
+      vms: [busyVm(90)],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: true }] },
+      queued: [
+        queuedJob({ id: 56, createdAt: NOW }),
+        queuedJob({ id: 55, createdAt: NOW - MINUTE }),
+      ],
+      settings: { maxVms: 2 },
+    });
+    await createReconcile(deps)(NOW);
+    expect(started).toEqual([55]);
+  });
+
+  test('adopts again within the minute while a job waits for a slot', async () => {
+    const vms = [busyVm(90)];
+    const { started, sleeps, deps } = setup({
+      vms,
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: true }] },
+      queued: [queuedJob({ id: 55 })],
+      settings: { maxVms: 1 },
+      // The busy VM's job finishes during the first wait and its VM is deleted.
+      onSleep: () => {
+        vms.splice(0, vms.length);
+      },
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(sleeps).toEqual([ADOPT_INTERVAL_MS]);
+    expect(started).toEqual([55]);
+    expect(summary.started).toBe(1);
+  });
+
+  test('repeats while a job waits for a slot, at most the pass limit within one run', async () => {
+    const { started, sleeps, deps } = setup({
+      vms: [busyVm(90)],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: true }] },
+      queued: [queuedJob({ id: 55 })],
+      settings: { maxVms: 1 },
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([]);
+    expect(summary.passes).toBe(ADOPT_PASSES);
+    expect(sleeps).toHaveLength(ADOPT_PASSES - 1);
+  });
+
+  test('leaves a capacity deferral to the next minute instead of repeating it', async () => {
+    // Each start generates a JIT config first, so a retry would register another runner.
+    const { started, sleeps, deps } = setup({
+      queued: [queuedJob({ id: 55 })],
+      startResult: async () => ({ kind: 'deferred', reason: 'agent37-capacity' }),
+    });
+    await createReconcile(deps)(NOW);
+
+    expect(started).toEqual([55]);
+    expect(sleeps).toEqual([]);
+  });
+
+  test('waits only the rest of the interval after a slow pass', async () => {
+    const vms = [busyVm(90)];
+    const { sleeps, deps, advance } = setup({
+      vms,
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: true }] },
+      queued: [queuedJob({ id: 55 })],
+      settings: { maxVms: 1 },
+      onSleep: () => {
+        vms.splice(0, vms.length);
+      },
+    });
+    const slowList = deps.github.listQueuedJobs;
+    deps.github.listQueuedJobs = async (input) => {
+      advance(4_000);
+      return slowList(input);
+    };
+    await createReconcile(deps)(NOW);
+    expect(sleeps[0]).toBe(ADOPT_INTERVAL_MS - 4_000);
+  });
+
+  test('names an adopted VM the same in concurrent passes, so the second one collides', async () => {
+    const first = setup({ queued: [queuedJob({ id: 55 })] });
+    const second = setup({ queued: [queuedJob({ id: 55 })] });
+    await Promise.all([createReconcile(first.deps)(NOW), createReconcile(second.deps)(NOW)]);
+    expect(first.startedNames).toEqual(second.startedNames);
+    expect(first.startedNames[0]).toMatch(/^runbox-55-t[a-z0-9]+$/);
+  });
+
+  test('reads the VMs after the queued jobs, so a VM made meanwhile covers its job', async () => {
+    const vms: Agent37Vm[] = [];
+    const { started, deps } = setup({ vms, queued: [queuedJob({ id: 55 })] });
+    const listQueued = deps.github.listQueuedJobs;
+    deps.github.listQueuedJobs = async (input) => {
+      const jobs = await listQueued(input);
+      // The queued webhook for job 55 creates its VM while the queue is being read.
+      vms.push(
+        vm({
+          id: 'vm-55',
+          name: 'runbox-55',
+          createdAt: NOW,
+          metadata: { ...vm().metadata, job_id: '55' },
+        }),
+      );
+      return jobs;
+    };
+    await createReconcile(deps)(NOW);
+    expect(started).toEqual([]);
+  });
+
+  test('does not wait for another pass when nothing waits', async () => {
+    const { sleeps, deps } = setup({ queued: [queuedJob({ id: 55 })] });
+    await createReconcile(deps)(NOW);
+    expect(sleeps).toEqual([]);
+  });
+
+  test('starts adopted jobs in parallel', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const { deps } = setup({
+      queued: [queuedJob({ id: 55 }), queuedJob({ id: 56 }), queuedJob({ id: 57 })],
+      startResult: async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await Bun.sleep(5);
+        inFlight -= 1;
+        return { kind: 'started', vmName: 'x', spec: { cpu: 4, mem: 8, disk: 30 } };
+      },
+    });
+    await createReconcile(deps)(NOW);
+    expect(peak).toBe(3);
+  });
+});
+
+describe('fillFreedSlot', () => {
+  test('starts the oldest queued job that has no VM', async () => {
+    const { started, deps } = setup({
+      queued: [
+        queuedJob({ id: 56, createdAt: NOW }),
+        queuedJob({ id: 55, createdAt: NOW - MINUTE }),
+      ],
+      settings: { maxVms: 1 },
+    });
+    const result = await fillFreedSlot(deps, { installationId: 7, now: NOW });
+
+    expect(started).toEqual([55]);
+    expect(result).toEqual({ started: 1, waiting: 1, errors: [] });
+  });
+
+  test('starts nothing while every slot is taken', async () => {
+    const { started, deps } = setup({
+      vms: [vm()],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-42', busy: true }] },
+      queued: [queuedJob({ id: 55 })],
+      settings: { maxVms: 1 },
+    });
+    await fillFreedSlot(deps, { installationId: 7, now: NOW });
+    expect(started).toEqual([]);
   });
 });
 

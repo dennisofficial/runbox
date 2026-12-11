@@ -4,6 +4,7 @@ import {
   decideQueued,
   decideReap,
   isForkRun,
+  planAdopt,
   type QueuedMatch,
   type RunnerState,
   runnerStateFor,
@@ -324,5 +325,63 @@ describe('decideAdopt', () => {
         supply: [idleRunner('runbox-90'), idleRunner('runbox-91')],
       }),
     ).toEqual([1, 2, 3]);
+  });
+
+  test('lists the jobs to start oldest first across repos and labels', () => {
+    // The caller passes the queue oldest first; a cap on free slots must keep that order.
+    expect(
+      decideAdopt({
+        queued: [queued(1, 'runbox'), queued(2, 'runbox/cpu=8'), queued(3, 'runbox')],
+        supply: [],
+      }),
+    ).toEqual([1, 2, 3]);
+  });
+
+  test('one idle runner covers exactly one queued job, never more', () => {
+    expect(
+      decideAdopt({
+        queued: [queued(1), queued(2), queued(3), queued(4)],
+        supply: [idleRunner('runbox-90')],
+      }),
+    ).toHaveLength(3);
+  });
+});
+
+describe('planAdopt', () => {
+  const queued = (id: number, label = 'runbox'): QueuedMatch => ({
+    id,
+    repo: 'acme/widgets',
+    label,
+  });
+
+  test('starts every uncovered job when there are enough free slots', () => {
+    expect(planAdopt({ queued: [queued(1), queued(2)], supply: [], freeSlots: 5 })).toEqual({
+      start: [1, 2],
+      waiting: 0,
+    });
+  });
+
+  test('starts at most the free slots, oldest first, and counts the rest as waiting', () => {
+    expect(
+      planAdopt({
+        queued: [queued(1), queued(2, 'runbox/cpu=8'), queued(3), queued(4)],
+        supply: [],
+        freeSlots: 2,
+      }),
+    ).toEqual({ start: [1, 2], waiting: 2 });
+  });
+
+  test('starts nothing when no slot is free', () => {
+    expect(planAdopt({ queued: [queued(1)], supply: [], freeSlots: 0 })).toEqual({
+      start: [],
+      waiting: 1,
+    });
+  });
+
+  test('a negative free-slot count (VMs over the limit) starts nothing', () => {
+    expect(planAdopt({ queued: [queued(1)], supply: [], freeSlots: -3 })).toEqual({
+      start: [],
+      waiting: 1,
+    });
   });
 });

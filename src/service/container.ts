@@ -3,16 +3,29 @@ import type { Env } from '../env';
 import { createGithubApp, type GithubPort } from '../github/app';
 import { BOOTSTRAP_SCRIPT } from '../runner/bootstrap';
 import { RUNNER_IMAGE } from '../runner/image';
+import { type AdoptSummary, fillFreedSlot } from './adopt';
+import { coalesce } from './coalesce';
 import { ensureTemplate } from './ensure-template';
-import { type ControllerDeps, type ControllerSettings, handleQueued } from './on-workflow-job';
+import {
+  type ControllerDeps,
+  type ControllerSettings,
+  handleCompleted,
+  handleInProgress,
+  handleQueued,
+} from './on-workflow-job';
 import { createReconcile, type ReconcileDeps } from './reconcile';
+import type { WebhookHandlers } from './webhook';
 
 /** Builds the real adapters from env. Single tenant: one GitHub App, one Agent37 key. */
+
+// Module scope, so a burst of completions on one warm instance shares one refill per installation.
+const refillOnce = coalesce<number, AdoptSummary>();
 
 export function createController(env: Env): {
   deps: ControllerDeps;
   github: GithubPort;
   reconcile: ReturnType<typeof createReconcile>;
+  webhook: Omit<WebhookHandlers, 'runAfterResponse'>;
 } {
   const github = createGithubApp({
     appId: env.GITHUB_APP_ID,
@@ -57,11 +70,26 @@ export function createController(env: Env): {
         },
         { vmName: job.vmName },
       ),
+    now: () => Date.now(),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
 
   return {
     deps,
     github,
     reconcile: createReconcile(reconcileDeps),
+    webhook: {
+      verify: github.verifyWebhook,
+      queued: (event) => handleQueued(deps, event),
+      inProgress: (event) => handleInProgress(deps, event),
+      completed: async ({ installationId, ...event }) => {
+        const result = await handleCompleted(deps, event);
+        if (result.kind !== 'deleted' || !result.atLimit) return result;
+        const refill = await refillOnce(installationId, () =>
+          fillFreedSlot(reconcileDeps, { installationId, now: Date.now() }),
+        );
+        return { ...result, refill };
+      },
+    },
   };
 }
