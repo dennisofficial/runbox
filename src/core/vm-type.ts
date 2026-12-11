@@ -1,17 +1,26 @@
-/**
- * Pure A/B choice between the two Agent37 VM types. No I/O, no clock: the caller passes the
- * probability and a random source, so a test pins the outcome without stubbing Math.random.
- */
+import { isWithinSchedule, type PerfSchedule } from './perf-schedule';
+
+/** Pure choice of Agent37 VM type by mode, with no I/O and no randomness. */
 
 export type VmType = 'vm' | 'performance';
 
 export const isVmType = (value: string | undefined): value is VmType =>
   value === 'vm' || value === 'performance';
 
-/**
- * Picks `performance` with probability `share`, else `vm`. `share` is `RUNBOX_PERF_SHARE`, a
- * probability in [0, 1]; `random()` returns a number in [0, 1), as `Math.random` does.
- */
-export function chooseVmType(input: { share: number; random: () => number }): VmType {
-  return input.random() < input.share ? 'performance' : 'vm';
+/** The `RUNBOX_PERF_MODE` setting: `always`, `off`, or `schedule` with a parsed window. */
+export type PerfSetting =
+  | { mode: 'always' }
+  | { mode: 'off' }
+  | { mode: 'schedule'; schedule: PerfSchedule };
+
+/** `always` and `off` are fixed; `schedule` reads the injected clock against its window. */
+export function chooseVmType(input: { setting: PerfSetting; now: Date }): VmType {
+  switch (input.setting.mode) {
+    case 'always':
+      return 'performance';
+    case 'off':
+      return 'vm';
+    case 'schedule':
+      return isWithinSchedule(input.setting.schedule, input.now) ? 'performance' : 'vm';
+  }
 }

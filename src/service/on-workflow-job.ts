@@ -3,7 +3,7 @@ import { decideQueued } from '../core/decide';
 import { parseRunsOn, type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
 import { ownedVms } from '../core/scope';
-import { chooseVmType, type VmType } from '../core/vm-type';
+import { chooseVmType, type PerfSetting, type VmType } from '../core/vm-type';
 import type { GithubJobDetail } from '../github/app';
 
 /** Orchestration for `workflow_job` (queued / completed). State lives in Agent37 metadata. */
@@ -18,8 +18,8 @@ export type ControllerSettings = {
   allowPublicRepos: boolean;
   /** This deployment's GitHub App id. VMs are scoped by it on one shared Agent37 account. */
   appId: number;
-  /** Probability that a new VM is a `performance` instance, from `RUNBOX_PERF_SHARE`. */
-  perfShare: number;
+  /** How a new VM picks its type, from `RUNBOX_PERF_MODE` and `RUNBOX_PERF_SCHEDULE`. */
+  perf: PerfSetting;
 };
 
 export type ControllerDeps = {
@@ -188,8 +188,8 @@ export async function handleQueued(
 
   const label = runboxLabel(event.job.labels) ?? 'runbox';
   const vmType: VmType = chooseVmType({
-    share: deps.settings.perfShare,
-    random: Math.random,
+    setting: deps.settings.perf,
+    now: new Date(deps.now()),
   });
   const jit = await deps.github.generateJitConfig({
     installationId: event.installationId,

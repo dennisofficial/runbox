@@ -100,19 +100,20 @@ Open `PUBLIC_URL/` and click **Create GitHub App**, then install it on the repos
 
 ## Environment
 
-Every value is required. There are no defaults: a missing value is a startup error.
+Every value is required unless the row says optional. There are no other defaults: a missing required value is a startup error.
 
-| Variable                    | Meaning                                                                                      |
-| --------------------------- | -------------------------------------------------------------------------------------------- |
-| `GITHUB_APP_ID`             | GitHub App id                                                                                |
-| `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)                                             |
-| `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                                                       |
-| `AGENT37_API_KEY`           | Agent37 workspace API key                                                                    |
-| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image)                                        |
-| `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                                                  |
-| `RUNBOX_PERF_SHARE`         | Optional probability in `0..1` that a new VM is an Agent37 `performance` instance; unset = 0 |
-| `RUNBOX_ALLOW_PUBLIC_REPOS` | `true` or `false`: may jobs from public repositories run                                     |
-| `CRON_SECRET`               | Bearer token that Vercel cron sends to `/api/cron/reconcile`                                 |
+| Variable                    | Meaning                                                                                                       |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `GITHUB_APP_ID`             | GitHub App id                                                                                                 |
+| `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)                                                              |
+| `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                                                                        |
+| `AGENT37_API_KEY`           | Agent37 workspace API key                                                                                     |
+| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image)                                                         |
+| `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                                                                   |
+| `RUNBOX_PERF_MODE`          | Optional: `always`, `schedule` or `off` for the VM type of a new VM; unset = `off`                            |
+| `RUNBOX_PERF_SCHEDULE`      | Window for `schedule` mode: `<days> <HH:MM>-<HH:MM> <IANA zone>`, e.g. `Mon-Fri 08:00-19:00 America/New_York` |
+| `RUNBOX_ALLOW_PUBLIC_REPOS` | `true` or `false`: may jobs from public repositories run                                                      |
+| `CRON_SECRET`               | Bearer token that Vercel cron sends to `/api/cron/reconcile`                                                  |
 
 ## Dev commands
 

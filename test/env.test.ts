@@ -22,24 +22,42 @@ describe('loadEnv RUNBOX_POOL', () => {
   });
 });
 
-describe('loadEnv RUNBOX_PERF_SHARE', () => {
-  test('treats a missing share as 0, so every VM stays a vm', () => {
-    expect(loadEnv(base).RUNBOX_PERF_SHARE).toBe(0);
+describe('loadEnv RUNBOX_PERF_MODE / RUNBOX_PERF_SCHEDULE', () => {
+  test('a missing mode means off, so every VM is a plain vm', () => {
+    expect(loadEnv(base).perfSetting).toEqual({ mode: 'off' });
   });
 
-  test('accepts a probability inside 0..1', () => {
-    expect(loadEnv({ ...base, RUNBOX_PERF_SHARE: '0.5' }).RUNBOX_PERF_SHARE).toBe(0.5);
-    expect(loadEnv({ ...base, RUNBOX_PERF_SHARE: '1' }).RUNBOX_PERF_SHARE).toBe(1);
+  test('accepts always and off', () => {
+    expect(loadEnv({ ...base, RUNBOX_PERF_MODE: 'always' }).perfSetting).toEqual({
+      mode: 'always',
+    });
+    expect(loadEnv({ ...base, RUNBOX_PERF_MODE: 'off' }).perfSetting).toEqual({ mode: 'off' });
   });
 
-  test('rejects a value above 1', () => {
-    expect(() => loadEnv({ ...base, RUNBOX_PERF_SHARE: '1.5' })).toThrow(
-      'invalid runbox environment: RUNBOX_PERF_SHARE',
+  test('schedule mode parses the window', () => {
+    const { perfSetting } = loadEnv({
+      ...base,
+      RUNBOX_PERF_MODE: 'schedule',
+      RUNBOX_PERF_SCHEDULE: 'Mon-Fri 08:00-19:00 America/New_York',
+    });
+    expect(perfSetting.mode).toBe('schedule');
+    if (perfSetting.mode !== 'schedule') throw new Error('expected schedule mode');
+    expect(perfSetting.schedule.zone).toBe('America/New_York');
+  });
+
+  test('rejects schedule mode without a schedule', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_PERF_MODE: 'schedule' })).toThrow(
+      'invalid runbox environment: RUNBOX_PERF_SCHEDULE',
     );
   });
 
-  test('rejects a value below 0 and a non-number', () => {
-    expect(() => loadEnv({ ...base, RUNBOX_PERF_SHARE: '-0.1' })).toThrow('RUNBOX_PERF_SHARE');
-    expect(() => loadEnv({ ...base, RUNBOX_PERF_SHARE: 'half' })).toThrow('RUNBOX_PERF_SHARE');
+  test('rejects an unknown mode', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_PERF_MODE: 'sometimes' })).toThrow('RUNBOX_PERF_MODE');
+  });
+
+  test('validates a schedule even when the mode ignores it', () => {
+    expect(() =>
+      loadEnv({ ...base, RUNBOX_PERF_MODE: 'always', RUNBOX_PERF_SCHEDULE: 'nonsense' }),
+    ).toThrow('RUNBOX_PERF_SCHEDULE');
   });
 });

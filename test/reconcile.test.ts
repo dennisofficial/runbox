@@ -98,7 +98,7 @@ const setup = (options: {
       maxVms: 10,
       allowPublicRepos: false,
       appId: 123,
-      perfShare: 0,
+      perf: { mode: 'off' },
       ...options.settings,
     },
     async startQueued(installationId, job) {
