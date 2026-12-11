@@ -70,6 +70,7 @@ const setup = (options: {
   const runnerCalls: string[] = [];
   const started: number[] = [];
   const startedNames: string[] = [];
+  const startedHeads: Array<string | null> = [];
   const sleeps: number[] = [];
   let clock = NOW;
   const deps: ReconcileDeps = {
@@ -103,6 +104,7 @@ const setup = (options: {
     async startQueued(installationId, job) {
       started.push(job.id);
       startedNames.push(job.vmName);
+      startedHeads.push(job.headRepoFullName);
       if (options.startResult !== undefined) return options.startResult(job.id);
       // A started VM is live and booting on the next pass, as in Agent37.
       fleet.push({
@@ -134,6 +136,7 @@ const setup = (options: {
     runnerCalls,
     started,
     startedNames,
+    startedHeads,
     sleeps,
     deps,
     advance: (ms: number) => {
@@ -166,6 +169,7 @@ const queuedJob = (overrides: Partial<GithubJob> = {}): GithubJob => ({
   repoIsPublic: false,
   runId: 900,
   createdAt: NOW,
+  headRepoFullName: 'acme/widgets',
   ...overrides,
 });
 
@@ -258,6 +262,15 @@ describe('reconcile reap', () => {
 });
 
 describe('reconcile adopt', () => {
+  test('hands the run list head repository to the start, so the fork check needs no lookup', async () => {
+    const { startedHeads, deps } = setup({
+      queued: [queuedJob({ id: 55, headRepoFullName: 'acme/widgets' })],
+    });
+    await createReconcile(deps)(NOW);
+
+    expect(startedHeads).toEqual(['acme/widgets']);
+  });
+
   test('starts every queued job when no VM exists', async () => {
     const { started, deps } = setup({
       queued: [queuedJob({ id: 55 }), queuedJob({ id: 56 })],

@@ -20,9 +20,19 @@ describe('fetchQueuedJobs', () => {
       if (route === 'GET /repos/{owner}/{repo}/actions/runs') {
         statuses.push(String(params?.status));
         if (params?.status === 'queued') {
-          return { workflow_runs: [{ id: 900, created_at: '2026-12-09T10:00:00Z' }] };
+          return {
+            workflow_runs: [
+              {
+                id: 900,
+                created_at: '2026-12-09T10:00:00Z',
+                head_repository: { full_name: 'acme/widgets' },
+              },
+            ],
+          };
         }
-        return { workflow_runs: [{ id: 901, created_at: '2026-12-09T10:05:00Z' }] };
+        return {
+          workflow_runs: [{ id: 901, created_at: '2026-12-09T10:05:00Z', head_repository: null }],
+        };
       }
       if (route === 'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs') {
         if (params?.run_id === 900) {
@@ -50,6 +60,8 @@ describe('fetchQueuedJobs', () => {
     expect(jobs.map((job) => job.id)).toEqual([55, 57]);
     expect(jobs.map((job) => job.runId)).toEqual([900, 901]);
     expect(jobs[0]).toMatchObject({ owner: 'acme', repo: 'widgets', repoIsPublic: true });
+    // The run list's head repository rides along, so the fork check needs no extra lookup.
+    expect(jobs.map((job) => job.headRepoFullName)).toEqual(['acme/widgets', null]);
   });
 });
 
@@ -95,23 +107,29 @@ describe('resolveForkRun', () => {
     expect(attempts).toBe(2);
   });
 
-  test('falls back to the payload head when the API fails, deciding not-fork', async () => {
+  test('decides not-fork from a known head repository without a lookup', async () => {
+    let requests = 0;
     const octokit = requester(() => {
-      throw new Error('boom');
+      requests += 1;
+      throw new Error('Not Found');
     });
 
     expect(await resolveForkRun(octokit, { ...input, headRepoFullName: 'acme/widgets' })).toBe(
       false,
     );
+    expect(requests).toBe(0);
   });
 
-  test('falls back to the payload head when the API fails, deciding fork', async () => {
+  test('decides fork from a known head repository without a lookup', async () => {
+    let requests = 0;
     const octokit = requester(() => {
-      throw new Error('boom');
+      requests += 1;
+      return { head_repository: { full_name: 'acme/widgets' } };
     });
 
     expect(await resolveForkRun(octokit, { ...input, headRepoFullName: 'stranger/widgets' })).toBe(
       true,
     );
+    expect(requests).toBe(0);
   });
 });
