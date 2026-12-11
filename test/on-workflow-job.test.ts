@@ -72,7 +72,7 @@ const setup = (
     maxVms: 10,
     allowPublicRepos: false,
     appId: 123,
-    perfShare: 0,
+    perf: { mode: 'off' },
     ...options.settings,
   };
   const ensureCalls: string[] = [];
@@ -145,7 +145,7 @@ describe('handleQueued', () => {
   });
 
   test('records the performance type in metadata, env and the create call', async () => {
-    const { agent37, deps } = setup({ settings: { perfShare: 1 } });
+    const { agent37, deps } = setup({ settings: { perf: { mode: 'always' } } });
     await handleQueued(deps, queuedEvent);
 
     expect(agent37.created[0]?.type).toBe('performance');
