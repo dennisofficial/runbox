@@ -47,6 +47,8 @@ export type AdoptDeps = {
       runId: number;
       /** A unique VM name for an adopted VM, so it never collides with a busy trigger VM. */
       vmName: string;
+      /** The run's head repository from the run list; the fork check decides from it. */
+      headRepoFullName: string | null;
     },
   ): Promise<QueuedResult>;
 };
@@ -219,6 +221,7 @@ async function startOne(
       repoIsPublic: job.repoIsPublic,
       runId: job.runId,
       vmName: input.vmName(job.id),
+      headRepoFullName: job.headRepoFullName,
     });
     if (result.kind === 'started') summary.started += 1;
   } catch (error) {

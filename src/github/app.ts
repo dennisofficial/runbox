@@ -16,6 +16,8 @@ export type GithubJob = {
   runId: number;
   /** Epoch ms the run was created; reconcile starts the oldest deferred job first. */
   createdAt: number;
+  /** The run's head repository from the run list, so the fork check needs no extra lookup. */
+  headRepoFullName: string | null;
 };
 
 export type GithubRunner = {
@@ -108,7 +110,13 @@ const installationReposSchema = z.object({
 });
 
 const queuedRunsSchema = z.object({
-  workflow_runs: z.array(z.object({ id: z.number(), created_at: z.string() })),
+  workflow_runs: z.array(
+    z.object({
+      id: z.number(),
+      created_at: z.string(),
+      head_repository: z.object({ full_name: z.string() }).nullish(),
+    }),
+  ),
 });
 
 const jobSchema = z.object({
@@ -202,15 +210,18 @@ export async function fetchQueuedJobs(octokit: GithubRequester): Promise<GithubJ
         }),
       ),
     );
-    const runs = new Map<number, string>();
+    const runs = new Map<number, { createdAt: string; headRepoFullName: string | null }>();
     for (const page of runPages) {
       for (const run of queuedRunsSchema.parse(page.data).workflow_runs) {
-        runs.set(run.id, run.created_at);
+        runs.set(run.id, {
+          createdAt: run.created_at,
+          headRepoFullName: run.head_repository?.full_name ?? null,
+        });
       }
     }
     const runJobs = await pMap(
       runs,
-      async ([runId, createdAt]) => {
+      async ([runId, run]) => {
         const jobsResponse = await octokit.request(
           'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
           { owner, repo: repo.name, run_id: runId, per_page: 100 },
@@ -225,7 +236,8 @@ export async function fetchQueuedJobs(octokit: GithubRequester): Promise<GithubJ
             repo: repo.name,
             repoIsPublic: !repo.private,
             runId,
-            createdAt: Date.parse(createdAt),
+            createdAt: Date.parse(run.createdAt),
+            headRepoFullName: run.headRepoFullName,
           }));
       },
       { concurrency: RUN_JOBS_CONCURRENCY },
@@ -236,16 +248,21 @@ export async function fetchQueuedJobs(octokit: GithubRequester): Promise<GithubJ
 }
 
 /**
- * Whether a run comes from a fork. It retries the run lookup once; if both attempts fail it falls
- * back to the head repository the webhook payload carried. When that is absent the run is
- * undecided (`null`), so the caller can defer the job instead of failing the webhook. A fork is
- * never started.
+ * Whether a run comes from a fork. A head repository the caller already holds (reconcile reads it
+ * from the run list) decides without a lookup. Otherwise it reads the run, retrying once; when
+ * both attempts fail the run is undecided (`null`), so the caller defers the job instead of
+ * failing the webhook, and the next reconcile decides from the run list. A fork is never started.
  */
 export async function resolveForkRun(
   octokit: GithubRequester,
   input: { owner: string; repo: string; runId: number; headRepoFullName?: string | null },
 ): Promise<boolean | null> {
   const repoFullName = `${input.owner}/${input.repo}`;
+  // A head repository the caller already holds (from the run list) decides without a lookup, so
+  // a run that GitHub briefly answers 404 for still starts.
+  if (typeof input.headRepoFullName === 'string') {
+    return forkRun({ headRepositoryFullName: input.headRepoFullName, repoFullName });
+  }
   let lastError: unknown;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
@@ -262,9 +279,6 @@ export async function resolveForkRun(
     } catch (error) {
       lastError = error;
     }
-  }
-  if (input.headRepoFullName !== undefined && input.headRepoFullName !== null) {
-    return forkRun({ headRepositoryFullName: input.headRepoFullName, repoFullName });
   }
   const reason = lastError instanceof Error ? lastError.message : 'unknown error';
   console.log(
