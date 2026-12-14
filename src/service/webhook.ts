@@ -112,6 +112,7 @@ function workFor(
     return () =>
       handlers.completed({
         installationId,
+        repo,
         runnerName: job.runner_name ?? null,
         job: { startedAt: job.started_at ?? null, completedAt: job.completed_at ?? null },
       });

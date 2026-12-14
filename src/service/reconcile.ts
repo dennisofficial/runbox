@@ -3,10 +3,11 @@ import type { Agent37Vm } from '../agent37/client';
 import { decideReap, runnerStateFor, type VmRunner } from '../core/decide';
 import {
   type AdoptDeps,
-  adoptQueued,
+  adoptFromQueued,
   type Fleet,
   IO_CONCURRENCY,
   readFleet,
+  readQueued,
   runnersFor,
 } from './adopt';
 
@@ -54,12 +55,23 @@ export function createReconcile(deps: ReconcileDeps) {
       passes: 0,
       errors: [],
     };
-    const installations = await deps.github.listInstallations();
+    let installations: number[] = [];
+    try {
+      installations = await deps.github.listInstallations();
+    } catch (error) {
+      // A rate-limited listing returns cleanly so the cron does not 500 each minute while the
+      // gate backs off; no GitHub call is spent on reads that would fail the same way.
+      summary.errors.push(`installations: ${(error as Error).message}`);
+      return summary;
+    }
     summary.installations = installations.length;
-
     const fleet = await readFleet(deps, summary.errors);
     const reaped = await reapVms(deps, fleet, now, summary);
+    // Read the queued jobs once for the whole run and reuse them across passes: re-reading the
+    // installation's repos and their runs on every pass is what exhausted the API budget.
     let passStartedAt = deps.now();
+    const queued = await readQueued(deps, installations);
+    summary.errors.push(...queued.errors);
     let pass = await adoptPass(now, reaped);
 
     while (pass.waiting > 0 && summary.passes < ADOPT_PASSES) {
@@ -71,7 +83,7 @@ export function createReconcile(deps: ReconcileDeps) {
     return summary;
 
     async function adoptPass(at: number, exclude: ReadonlySet<string>) {
-      const result = await adoptQueued(deps, { installations, now: at, exclude });
+      const result = await adoptFromQueued(deps, { queuedBy: queued.queuedBy, now: at, exclude });
       summary.passes += 1;
       summary.started += result.started;
       summary.errors.push(...result.errors);

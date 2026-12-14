@@ -76,6 +76,7 @@ const setup = (
     ...options.settings,
   };
   const ensureCalls: string[] = [];
+  const deletedRunners: Array<{ repo: string; name: string }> = [];
   const deps: ControllerDeps = {
     github: {
       async generateJitConfig(input) {
@@ -88,6 +89,9 @@ const setup = (
       async getJob({ jobId }) {
         return { id: jobId, status: 'queued', labels: ['self-hosted', 'runbox'], runId: 777 };
       },
+      async deleteRunnerByName({ owner, repo, name }) {
+        deletedRunners.push({ repo: `${owner}/${repo}`, name });
+      },
     },
     agent37,
     settings,
@@ -97,7 +101,7 @@ const setup = (
     },
     now: options.now ?? (() => 1_000_000),
   };
-  return { agent37, jitCalls, ensureCalls, deps };
+  return { agent37, jitCalls, ensureCalls, deletedRunners, deps };
 };
 
 const queuedEvent = {
@@ -555,6 +559,19 @@ describe('handleCompleted', () => {
 
     expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42', minutes: 5, atLimit: false });
     expect(await agent37.listVms({ prefix: 'runbox-' })).toHaveLength(0);
+  });
+
+  test('deletes the runner registration of the finished job', async () => {
+    const { deps, deletedRunners } = setup();
+    await handleQueued(deps, queuedEvent);
+    await handleCompleted(deps, {
+      installationId: 7,
+      repo: 'acme/widgets',
+      runnerName: 'runbox-42',
+      job: { startedAt: null, completedAt: null },
+    });
+
+    expect(deletedRunners).toEqual([{ repo: 'acme/widgets', name: 'runbox-42' }]);
   });
 
   test('deletes the VM named by runner_name, not the one the job id implies', async () => {
