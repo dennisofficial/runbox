@@ -154,16 +154,43 @@ export async function adoptQueued(
   deps: AdoptDeps,
   input: { installations: number[]; now: number; exclude?: ReadonlySet<string> },
 ): Promise<AdoptSummary> {
-  const summary: AdoptSummary = { started: 0, waiting: 0, errors: [] };
-  const queuedBy = new Map<number, QueuedRunbox>();
-  for (const installationId of input.installations) {
+  const { queuedBy, errors } = await readQueued(deps, input.installations);
+  const summary = await adoptFromQueued(deps, { queuedBy, now: input.now, exclude: input.exclude });
+  summary.errors.unshift(...errors);
+  return summary;
+}
+
+export type QueuedBy = Map<number, QueuedRunbox>;
+
+/**
+ * Reads each installation's queued runbox jobs once. Reconcile reads this once per run and reuses
+ * it across its adopt passes, so a burst of deferred jobs costs the GitHub fan-out once a minute,
+ * not once a pass.
+ */
+export async function readQueued(
+  deps: AdoptDeps,
+  installations: number[],
+): Promise<{ queuedBy: QueuedBy; errors: string[] }> {
+  const queuedBy: QueuedBy = new Map();
+  const errors: string[] = [];
+  for (const installationId of installations) {
     try {
       const queued = runboxJobs(await deps.github.listQueuedJobs({ installationId }));
       if (queued.matches.length > 0) queuedBy.set(installationId, queued);
     } catch (error) {
-      summary.errors.push(`installation ${installationId}: ${(error as Error).message}`);
+      errors.push(`installation ${installationId}: ${(error as Error).message}`);
     }
   }
+  return { queuedBy, errors };
+}
+
+/** One adoption pass over an already-read queued set: reads the fleet, then starts the deficit. */
+export async function adoptFromQueued(
+  deps: AdoptDeps,
+  input: { queuedBy: QueuedBy; now: number; exclude?: ReadonlySet<string> },
+): Promise<AdoptSummary> {
+  const summary: AdoptSummary = { started: 0, waiting: 0, errors: [] };
+  const { queuedBy } = input;
   // Nothing waits: skip the VM and runner reads, which cost an Agent37 and a GitHub call.
   if (queuedBy.size === 0) return summary;
 

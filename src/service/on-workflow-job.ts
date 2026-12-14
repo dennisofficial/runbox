@@ -45,6 +45,12 @@ export type ControllerDeps = {
       repo: string;
       jobId: number;
     }): Promise<GithubJobDetail>;
+    deleteRunnerByName(input: {
+      installationId: number;
+      owner: string;
+      repo: string;
+      name: string;
+    }): Promise<void>;
   };
   agent37: Agent37Port;
   settings: ControllerSettings;
@@ -336,6 +342,10 @@ export async function handleInProgress(
 }
 
 export type CompletedEvent = {
+  /** The installation the job ran under, so its runner registration can be deleted. */
+  installationId?: number;
+  /** `owner/repo` the job ran in, for the same reason. */
+  repo?: string;
   /** `workflow_job.runner_name`: the VM that actually ran the job, not the one its id implies. */
   runnerName: string | null;
   job: { startedAt: string | null; completedAt: string | null };
@@ -375,10 +385,34 @@ export async function handleCompleted(
   if (vm !== undefined) {
     await deps.agent37.deleteVm(vm.id);
   }
+  // Delete the runner registration too, so it does not linger offline. A JIT ephemeral runner is
+  // usually removed by GitHub once its job finishes; this covers the registrations that are not.
+  await deleteRunnerRegistration(deps, event, runnerName);
   return {
     kind: 'deleted',
     vmName: runnerName,
     minutes,
     atLimit: vm !== undefined && live >= deps.settings.maxVms,
   };
+}
+
+/** Best-effort removal of a finished job's runner registration; a failure is logged, not fatal. */
+async function deleteRunnerRegistration(
+  deps: ControllerDeps,
+  event: CompletedEvent,
+  runnerName: string,
+): Promise<void> {
+  if (event.installationId === undefined || event.repo === undefined) return;
+  const [owner, repo] = event.repo.split('/');
+  if (!owner || !repo) return;
+  try {
+    await deps.github.deleteRunnerByName({
+      installationId: event.installationId,
+      owner,
+      repo,
+      name: runnerName,
+    });
+  } catch (error) {
+    console.error(`runbox: delete runner ${runnerName} failed: ${(error as Error).message}`);
+  }
 }

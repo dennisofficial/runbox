@@ -66,6 +66,12 @@ export type GithubPort = {
     repo: string;
     runnerId: number;
   }): Promise<void>;
+  deleteRunnerByName(input: {
+    installationId: number;
+    owner: string;
+    repo: string;
+    name: string;
+  }): Promise<void>;
   getJob(input: {
     installationId: number;
     owner: string;
@@ -287,6 +293,85 @@ export async function resolveForkRun(
   return null;
 }
 
+/** Raised when calls are refused locally because the installation is rate limited. */
+export class RateLimitedError extends Error {
+  constructor() {
+    super('GitHub installation is rate limited: backing off until the reset time');
+    this.name = 'RateLimitedError';
+  }
+}
+
+export type RateLimitGate = {
+  blocked(now: number): boolean;
+  observe(error: unknown, now: number): void;
+};
+
+/** Records the reset time of a rate-limit response so later calls wait for it instead of retrying. */
+export function createRateLimitGate(): RateLimitGate {
+  let blockedUntil = 0;
+  return {
+    blocked(now) {
+      return now < blockedUntil;
+    },
+    observe(error, now) {
+      const reset = rateLimitResetMs(error, now);
+      if (reset !== null && reset > now) blockedUntil = Math.max(blockedUntil, reset);
+    },
+  };
+}
+
+function isRateLimited403(message: string | undefined, headers: Record<string, string>): boolean {
+  if (headers['x-ratelimit-remaining'] === '0') return true;
+  if (headers['retry-after'] !== undefined) return true;
+  return typeof message === 'string' && /rate limit/i.test(message);
+}
+
+/** Milliseconds until GitHub's rate limit resets, from a 403/429 response; null if not one. */
+export function rateLimitResetMs(error: unknown, now: number): number | null {
+  const e = error as {
+    status?: number;
+    message?: string;
+    response?: { headers?: Record<string, string> };
+  };
+  if (e.status !== 403 && e.status !== 429) return null;
+  const headers = e.response?.headers ?? {};
+  if (e.status === 403 && !isRateLimited403(e.message, headers)) return null;
+  const retryAfter = headers['retry-after'];
+  if (retryAfter !== undefined) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) return now + seconds * 1000;
+  }
+  const reset = headers['x-ratelimit-reset'];
+  if (reset !== undefined) {
+    const seconds = Number(reset);
+    if (Number.isFinite(seconds)) return seconds * 1000;
+  }
+  return now + 60_000;
+}
+
+/** One gate per process: every request on a warm instance shares the same backoff window. */
+const rateGate = createRateLimitGate();
+
+/** Wraps a requester so it refuses calls locally while the installation is rate limited. */
+export function guardRequest(
+  inner: GithubRequester,
+  gate: RateLimitGate,
+  clock: () => number = Date.now,
+): GithubRequester {
+  return {
+    async request(route, parameters) {
+      const now = clock();
+      if (gate.blocked(now)) throw new RateLimitedError();
+      try {
+        return await inner.request(route, parameters);
+      } catch (error) {
+        gate.observe(error, now);
+        throw error;
+      }
+    },
+  };
+}
+
 export function createGithubApp(input: {
   appId: number;
   privateKey: string;
@@ -295,8 +380,14 @@ export function createGithubApp(input: {
   const app = appFor(input.appId, input.privateKey);
   const verifyWebhook = createWebhookVerifier(input.webhookSecret);
 
-  const octokitFor = async (installationId: number) =>
-    (await app.getInstallationOctokit(installationId)) as unknown as GithubRequester;
+  const octokitFor = async (installationId: number) => {
+    const now = Date.now();
+    if (rateGate.blocked(now)) throw new RateLimitedError();
+    const octokit = (await app.getInstallationOctokit(
+      installationId,
+    )) as unknown as GithubRequester;
+    return guardRequest(octokit, rateGate);
+  };
 
   return {
     verifyWebhook,
@@ -360,6 +451,35 @@ export function createGithubApp(input: {
       }
     },
 
+    async deleteRunnerByName({ installationId, owner, repo, name }) {
+      const octokit = await octokitFor(installationId);
+      for (let page = 1; ; page += 1) {
+        const response = await octokit.request('GET /repos/{owner}/{repo}/actions/runners', {
+          owner,
+          repo,
+          per_page: 100,
+          page,
+        });
+        const parsed = runnersSchema.parse(response.data);
+        const match = parsed.runners.find((runner) => runner.name === name);
+        if (match !== undefined) {
+          try {
+            await octokit.request('DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}', {
+              owner,
+              repo,
+              runner_id: match.id,
+            });
+          } catch (error) {
+            // A runner already removed (ephemeral runner finished) is the success case.
+            if ((error as { status?: number }).status === 404) return;
+            throw error;
+          }
+          return;
+        }
+        if (parsed.runners.length < 100) return;
+      }
+    },
+
     async getJob({ installationId, owner, repo, jobId }) {
       const octokit = await octokitFor(installationId);
       const response = await octokit.request('GET /repos/{owner}/{repo}/actions/jobs/{job_id}', {
@@ -372,8 +492,15 @@ export function createGithubApp(input: {
     },
 
     async listInstallations() {
-      const response = await app.octokit.request('GET /app/installations', { per_page: 100 });
-      return installationsSchema.parse(response.data).map((installation) => installation.id);
+      const now = Date.now();
+      if (rateGate.blocked(now)) throw new RateLimitedError();
+      try {
+        const response = await app.octokit.request('GET /app/installations', { per_page: 100 });
+        return installationsSchema.parse(response.data).map((installation) => installation.id);
+      } catch (error) {
+        rateGate.observe(error, now);
+        throw error;
+      }
     },
 
     async describeApp() {

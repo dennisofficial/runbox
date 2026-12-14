@@ -83,8 +83,8 @@ export function createController(env: Env): {
       verify: github.verifyWebhook,
       queued: (event) => handleQueued(deps, event),
       inProgress: (event) => handleInProgress(deps, event),
-      completed: async ({ installationId, ...event }) => {
-        const result = await handleCompleted(deps, event);
+      completed: async ({ installationId, repo, ...event }) => {
+        const result = await handleCompleted(deps, { installationId, repo, ...event });
         if (result.kind !== 'deleted' || !result.atLimit) return result;
         const refill = await refillOnce(installationId, () =>
           fillFreedSlot(reconcileDeps, { installationId, now: Date.now() }),

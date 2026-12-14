@@ -72,6 +72,7 @@ const setup = (options: {
   const startedNames: string[] = [];
   const startedHeads: Array<string | null> = [];
   const sleeps: number[] = [];
+  let queuedCalls = 0;
   let clock = NOW;
   const deps: ReconcileDeps = {
     github: {
@@ -79,6 +80,7 @@ const setup = (options: {
         return options.installations ?? [7];
       },
       async listQueuedJobs() {
+        queuedCalls += 1;
         return options.queued ?? [];
       },
       async listRunners({ owner, repo }) {
@@ -142,6 +144,7 @@ const setup = (options: {
     advance: (ms: number) => {
       clock += ms;
     },
+    queuedCalls: () => queuedCalls,
   };
 };
 
@@ -554,6 +557,33 @@ describe('reconcile adopt within the free slots', () => {
     expect(started).toEqual([]);
     expect(summary.passes).toBe(ADOPT_PASSES);
     expect(sleeps).toHaveLength(ADOPT_PASSES - 1);
+  });
+
+  test('reads the queued jobs once for the whole run, not once per adopt pass', async () => {
+    const { deps, queuedCalls } = setup({
+      vms: [
+        vm({
+          id: 'vm-90',
+          name: 'runbox-90',
+          metadata: {
+            runbox: '1',
+            job_id: '90',
+            repo: 'acme/widgets',
+            installation_id: '7',
+            label: 'runbox',
+            app_id: '123',
+          },
+        }),
+      ],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: true }] },
+      queued: [queuedJob({ id: 55 })],
+      settings: { maxVms: 1 },
+    });
+    const summary = await createReconcile(deps)(NOW);
+
+    // Several passes, but the installation's queued jobs are read only once.
+    expect(summary.passes).toBe(ADOPT_PASSES);
+    expect(queuedCalls()).toBe(1);
   });
 
   test('leaves a capacity deferral to the next minute instead of repeating it', async () => {
