@@ -284,6 +284,50 @@ describe('handleQueued', () => {
     expect((await realList({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual(['runbox-42']);
   });
 
+  test('deletes the leaked JIT runner when a create races past the max-vms limit', async () => {
+    const agent37 = fakeAgent37();
+    const realList = agent37.listVms.bind(agent37);
+    let calls = 0;
+    agent37.listVms = async (input) => {
+      calls += 1;
+      if (calls === 3) return [];
+      return realList(input);
+    };
+    const { deps, deletedRunners } = setup({ agent37, settings: { maxVms: 1 } });
+
+    await handleQueued(deps, queuedEvent);
+    const second = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
+    expect(second).toEqual({ kind: 'deferred', reason: 'max-vms' });
+    // Job 43's JIT runner was registered before the VM was deleted; its registration must go too.
+    expect(deletedRunners).toContainEqual({ repo: 'acme/widgets', name: 'runbox-43' });
+  });
+
+  test('deletes the leaked JIT runner when Agent37 capacity defers the job', async () => {
+    const agent37 = fakeAgent37();
+    agent37.createVm = async () => {
+      throw new Agent37Error('agent37 create runbox-42 -> 503 no_capacity', 503, 'no_capacity');
+    };
+    const { deps, deletedRunners } = setup({ agent37 });
+
+    expect(await handleQueued(deps, queuedEvent)).toEqual({
+      kind: 'deferred',
+      reason: 'agent37-capacity',
+    });
+    expect(deletedRunners).toEqual([{ repo: 'acme/widgets', name: 'runbox-42' }]);
+  });
+
+  test('deletes the leaked JIT runner when the bootstrap fails', async () => {
+    const agent37 = fakeAgent37();
+    agent37.exec = async () => ({ exitCode: 1, stdout: '', stderr: 'boom' });
+    const { deps, deletedRunners } = setup({ agent37 });
+
+    await expect(handleQueued(deps, queuedEvent)).rejects.toThrow('bootstrap failed');
+    expect(deletedRunners).toEqual([{ repo: 'acme/widgets', name: 'runbox-42' }]);
+  });
+
   test('defers on Agent37 quota without healing the template', async () => {
     const agent37 = fakeAgent37();
     agent37.createVm = async () => {
