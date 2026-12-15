@@ -205,6 +205,23 @@ export async function handleQueued(
     labels: event.job.labels,
   });
 
+  // generateJitConfig registered a runner named vmName. Every path below that does not end with a
+  // bootstrapped VM must delete that registration: a leaked registration lingers offline forever
+  // and inflates every runner-list call (the API pages by 100), until the installation's GitHub
+  // budget is exhausted. A 409 (already started) keeps the registration its live VM will use.
+  const discardJit = async () => {
+    try {
+      await deps.github.deleteRunnerByName({
+        installationId: event.installationId,
+        owner,
+        repo: repoName,
+        name: vmName,
+      });
+    } catch (deleteError) {
+      console.error(`runbox: discard runner ${vmName} failed: ${(deleteError as Error).message}`);
+    }
+  };
+
   const createVm = () =>
     deps.agent37.createVm({
       name: vmName,
@@ -226,10 +243,16 @@ export async function handleQueued(
   try {
     vm = await createVm();
   } catch (error) {
-    if (!(error instanceof Agent37Error)) throw error;
+    if (!(error instanceof Agent37Error)) {
+      await discardJit();
+      throw error;
+    }
     // A full account or region is not a failed job: leave it queued for the minute reconcile.
     const deferred = capacityReason(error);
-    if (deferred !== null) return defer(event.job.id, deferred);
+    if (deferred !== null) {
+      await discardJit();
+      return defer(event.job.id, deferred);
+    }
     // A replayed create for the same job is not an error: the first attempt already started it.
     if (error.status === 409) {
       return { kind: 'already-started', vmName };
@@ -241,11 +264,15 @@ export async function handleQueued(
     } catch (retryError) {
       if (retryError instanceof Agent37Error) {
         const retryDeferred = capacityReason(retryError);
-        if (retryDeferred !== null) return defer(event.job.id, retryDeferred);
+        if (retryDeferred !== null) {
+          await discardJit();
+          return defer(event.job.id, retryDeferred);
+        }
         if (retryError.status === 409) {
           return { kind: 'already-started', vmName };
         }
       }
+      await discardJit();
       throw retryError;
     }
   }
@@ -260,6 +287,7 @@ export async function handleQueued(
   ).filter((candidate) => candidate.status !== 'stopped');
   if (isBeyondMaxVms({ vms: ranked, maxVms: deps.settings.maxVms, selfName: vmName })) {
     await deps.agent37.deleteVm(vm.id);
+    await discardJit();
     return defer(event.job.id, 'max-vms');
   }
 
@@ -270,6 +298,7 @@ export async function handleQueued(
     console.error(
       `runbox: bootstrap failed job=${event.job.id} vm=${vmName}: ${script.stderr.slice(0, 500)}`,
     );
+    await discardJit();
     throw new Error(`bootstrap failed for ${vmName}: ${script.stderr.slice(0, 500)}`);
   }
 
