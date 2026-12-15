@@ -11,6 +11,7 @@ import {
 import { parseRunsOn, runboxLabel } from '../core/label';
 import { ownedVms } from '../core/scope';
 import type { GithubJob } from '../github/app';
+import { activity } from './activity';
 import {
   type ControllerSettings,
   jobIdFromVmName,
@@ -28,7 +29,7 @@ export type RunnersByRepo = Map<string, Map<string, RunnerInfo> | null>;
 
 export type AdoptDeps = {
   github: {
-    listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
+    listQueuedJobs(input: { installationId: number; repos?: string[] }): Promise<GithubJob[]>;
     listRunners(input: {
       installationId: number;
       owner: string;
@@ -152,9 +153,15 @@ const adoptSuffix = (now: number): string =>
  */
 export async function adoptQueued(
   deps: AdoptDeps,
-  input: { installations: number[]; now: number; exclude?: ReadonlySet<string> },
+  input: {
+    installations: number[];
+    now: number;
+    exclude?: ReadonlySet<string>;
+    /** Per installation, the repos to scan for queued jobs; see readQueued. */
+    scan?: Map<number, string[] | undefined>;
+  },
 ): Promise<AdoptSummary> {
-  const { queuedBy, errors } = await readQueued(deps, input.installations);
+  const { queuedBy, errors } = await readQueued(deps, input.installations, input.scan);
   const summary = await adoptFromQueued(deps, { queuedBy, now: input.now, exclude: input.exclude });
   summary.errors.unshift(...errors);
   return summary;
@@ -164,18 +171,24 @@ export type QueuedBy = Map<number, QueuedRunbox>;
 
 /**
  * Reads each installation's queued runbox jobs once. Reconcile reads this once per run and reuses
- * it across its adopt passes, so a burst of deferred jobs costs the GitHub fan-out once a minute,
- * not once a pass.
+ * it across its adopt passes, so a burst of deferred jobs costs the GitHub fan-out once a minute.
+ * `scan` limits each installation to the given repos; undefined means the full repo list, an empty
+ * list means nothing is active. Reconcile passes it so idle repos cost no requests.
  */
 export async function readQueued(
   deps: AdoptDeps,
   installations: number[],
+  scan?: Map<number, string[] | undefined>,
 ): Promise<{ queuedBy: QueuedBy; errors: string[] }> {
   const queuedBy: QueuedBy = new Map();
   const errors: string[] = [];
   for (const installationId of installations) {
+    const repos = scan?.get(installationId);
+    // A targeted scan with no active repos reads nothing this pass; the full-scan safety net at
+    // the reconcile level covers any queued job a lost webhook would hide.
+    if (scan !== undefined && repos !== undefined && repos.length === 0) continue;
     try {
-      const queued = runboxJobs(await deps.github.listQueuedJobs({ installationId }));
+      const queued = runboxJobs(await deps.github.listQueuedJobs({ installationId, repos }));
       if (queued.matches.length > 0) queuedBy.set(installationId, queued);
     } catch (error) {
       errors.push(`installation ${installationId}: ${(error as Error).message}`);
@@ -258,11 +271,17 @@ async function startOne(
 
 /**
  * A `completed` webhook freed a slot while the VMs were at the limit: start the oldest queued
- * job that waits for one now, instead of at the next reconcile.
+ * job that waits for one now, instead of at the next reconcile. Scoped to the repos with recent
+ * activity, so a burst of completions does not each fan out over every installed repo; when none
+ * is known the scan falls back to the full repo list.
  */
 export function fillFreedSlot(
   deps: AdoptDeps,
   input: { installationId: number; now: number },
 ): Promise<AdoptSummary> {
-  return adoptQueued(deps, { installations: [input.installationId], now: input.now });
+  const active = activity.repos(input.installationId, input.now);
+  const scan = new Map<number, string[] | undefined>([
+    [input.installationId, active.length > 0 ? active : undefined],
+  ]);
+  return adoptQueued(deps, { installations: [input.installationId], now: input.now, scan });
 }

@@ -1,9 +1,10 @@
 import { App } from '@octokit/app';
 import { Webhooks } from '@octokit/webhooks';
-import pMap from 'p-map';
 import { z } from 'zod';
 import { isForkRun as forkRun } from '../core/decide';
-import { parseRunsOn } from '../core/label';
+import { fetchInstallationQueuedJobs } from './queue';
+
+export { fetchQueuedJobs } from './queue';
 
 /** GitHub side: webhook signature check, installation tokens, JIT runner config, queued jobs. */
 
@@ -54,7 +55,7 @@ export type GithubPort = {
     /** The run's head repository, when the webhook payload carries it; used if the API fails. */
     headRepoFullName?: string | null;
   }): Promise<boolean | null>;
-  listQueuedJobs(input: { installationId: number }): Promise<GithubJob[]>;
+  listQueuedJobs(input: { installationId: number; repos?: string[] }): Promise<GithubJob[]>;
   listRunners(input: {
     installationId: number;
     owner: string;
@@ -80,6 +81,9 @@ export type GithubPort = {
   }): Promise<GithubJobDetail>;
   listInstallations(): Promise<number[]>;
   describeApp(): Promise<AppStatus>;
+  /** Requests made since the last reset, and the last `x-ratelimit-remaining` seen, for logging. */
+  budget(): { requests: number; remaining: number | null };
+  resetBudget(): void;
 };
 
 export type AppStatus = {
@@ -103,36 +107,6 @@ export function createWebhookVerifier(secret: string): WebhookVerifier {
 
 const jitResponseSchema = z.object({
   encoded_jit_config: z.string().min(1),
-});
-
-const installationReposSchema = z.object({
-  repositories: z.array(
-    z.object({
-      name: z.string(),
-      private: z.boolean(),
-      owner: z.object({ login: z.string() }),
-    }),
-  ),
-});
-
-const queuedRunsSchema = z.object({
-  workflow_runs: z.array(
-    z.object({
-      id: z.number(),
-      created_at: z.string(),
-      head_repository: z.object({ full_name: z.string() }).nullish(),
-    }),
-  ),
-});
-
-const jobSchema = z.object({
-  id: z.number(),
-  status: z.string(),
-  labels: z.array(z.string()),
-});
-
-const jobsSchema = z.object({
-  jobs: z.array(jobSchema),
 });
 
 const jobDetailSchema = z.object({
@@ -169,16 +143,12 @@ const runSchema = z.object({
   head_repository: z.object({ full_name: z.string() }).nullish(),
 });
 
-/** One queued run page is enough for the controller: a busy repo refills on the next minute. */
-const QUEUED_RUN_PAGE = 20;
-/** A still-queued job whose run already moved on is invisible to a status=queued query. */
-const QUEUED_RUN_STATUSES = ['queued', 'in_progress'] as const;
-/** Job lists fetched at once per repo; one CI burst has several active runs. */
-const RUN_JOBS_CONCURRENCY = 8;
-
 /** The slice of an Octokit instance these queries use, so tests can inject a fake one. */
 export type GithubRequester = {
-  request(route: string, parameters?: Record<string, unknown>): Promise<{ data: unknown }>;
+  request(
+    route: string,
+    parameters?: Record<string, unknown>,
+  ): Promise<{ data: unknown; status?: number; headers?: Record<string, string> }>;
 };
 
 /**
@@ -194,64 +164,6 @@ const appFor = (appId: number, privateKey: string): App => {
   sharedApp = { signature, app };
   return app;
 };
-
-/**
- * Every queued git job across the installation's repos, in a run that is queued or already
- * in_progress (a sibling job started, so the run moved on but its queued job is still waiting).
- * Only jobs that are themselves `queued` and carry a runbox `runs-on` label are kept.
- */
-export async function fetchQueuedJobs(octokit: GithubRequester): Promise<GithubJob[]> {
-  const reposResponse = await octokit.request('GET /installation/repositories', { per_page: 100 });
-  const repos = installationReposSchema.parse(reposResponse.data).repositories;
-  const queued: GithubJob[] = [];
-  for (const repo of repos) {
-    const owner = repo.owner.login;
-    const runPages = await Promise.all(
-      QUEUED_RUN_STATUSES.map((status) =>
-        octokit.request('GET /repos/{owner}/{repo}/actions/runs', {
-          owner,
-          repo: repo.name,
-          status,
-          per_page: QUEUED_RUN_PAGE,
-        }),
-      ),
-    );
-    const runs = new Map<number, { createdAt: string; headRepoFullName: string | null }>();
-    for (const page of runPages) {
-      for (const run of queuedRunsSchema.parse(page.data).workflow_runs) {
-        runs.set(run.id, {
-          createdAt: run.created_at,
-          headRepoFullName: run.head_repository?.full_name ?? null,
-        });
-      }
-    }
-    const runJobs = await pMap(
-      runs,
-      async ([runId, run]) => {
-        const jobsResponse = await octokit.request(
-          'GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs',
-          { owner, repo: repo.name, run_id: runId, per_page: 100 },
-        );
-        return jobsSchema
-          .parse(jobsResponse.data)
-          .jobs.filter((job) => job.status === 'queued' && parseRunsOn(job.labels) !== null)
-          .map((job) => ({
-            id: job.id,
-            labels: job.labels,
-            owner,
-            repo: repo.name,
-            repoIsPublic: !repo.private,
-            runId,
-            createdAt: Date.parse(run.createdAt),
-            headRepoFullName: run.headRepoFullName,
-          }));
-      },
-      { concurrency: RUN_JOBS_CONCURRENCY },
-    );
-    queued.push(...runJobs.flat());
-  }
-  return queued;
-}
 
 /**
  * Whether a run comes from a fork. A head repository the caller already holds (reconcile reads it
@@ -352,6 +264,38 @@ export function rateLimitResetMs(error: unknown, now: number): number | null {
 /** One gate per process: every request on a warm instance shares the same backoff window. */
 const rateGate = createRateLimitGate();
 
+/** Counts requests and keeps the last remaining quota, so the reconcile log shows the budget. */
+export type RequestMeter = { requests: number; remaining: number | null };
+const requestMeter: RequestMeter = { requests: 0, remaining: null };
+
+/** Remembers `x-ratelimit-remaining` from a response or a thrown error, when GitHub sends it. */
+function noteRemaining(meter: RequestMeter, headers: Record<string, string> | undefined): void {
+  const raw = headers?.['x-ratelimit-remaining'];
+  if (raw === undefined) return;
+  const remaining = Number(raw);
+  if (Number.isFinite(remaining)) meter.remaining = remaining;
+}
+
+/** Wraps a requester so each attempt against GitHub increments the meter and notes the quota. */
+export function meterRequests(inner: GithubRequester, meter: RequestMeter): GithubRequester {
+  return {
+    async request(route, parameters) {
+      meter.requests += 1;
+      try {
+        const response = await inner.request(route, parameters);
+        noteRemaining(meter, response.headers);
+        return response;
+      } catch (error) {
+        noteRemaining(
+          meter,
+          (error as { response?: { headers?: Record<string, string> } }).response?.headers,
+        );
+        throw error;
+      }
+    },
+  };
+}
+
 /** Wraps a requester so it refuses calls locally while the installation is rate limited. */
 export function guardRequest(
   inner: GithubRequester,
@@ -386,11 +330,20 @@ export function createGithubApp(input: {
     const octokit = (await app.getInstallationOctokit(
       installationId,
     )) as unknown as GithubRequester;
-    return guardRequest(octokit, rateGate);
+    return guardRequest(meterRequests(octokit, requestMeter), rateGate);
   };
 
   return {
     verifyWebhook,
+
+    budget() {
+      return { requests: requestMeter.requests, remaining: requestMeter.remaining };
+    },
+
+    resetBudget() {
+      requestMeter.requests = 0;
+      requestMeter.remaining = null;
+    },
 
     async generateJitConfig({ installationId, owner, repo, name, labels }) {
       const octokit = await octokitFor(installationId);
@@ -413,9 +366,9 @@ export function createGithubApp(input: {
       return resolveForkRun(octokit, { owner, repo, runId, headRepoFullName });
     },
 
-    async listQueuedJobs({ installationId }) {
+    async listQueuedJobs({ installationId, repos }) {
       const octokit = await octokitFor(installationId);
-      return fetchQueuedJobs(octokit);
+      return fetchInstallationQueuedJobs(octokit, installationId, Date.now(), repos);
     },
 
     async listRunners({ installationId, owner, repo }) {

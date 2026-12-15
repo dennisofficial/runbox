@@ -3,6 +3,7 @@ import type { Env } from '../env';
 import { createGithubApp, type GithubPort } from '../github/app';
 import { BOOTSTRAP_SCRIPT } from '../runner/bootstrap';
 import { RUNNER_IMAGE } from '../runner/image';
+import { activity } from './activity';
 import { type AdoptSummary, fillFreedSlot } from './adopt';
 import { coalesce } from './coalesce';
 import { ensureTemplate } from './ensure-template';
@@ -13,7 +14,7 @@ import {
   handleInProgress,
   handleQueued,
 } from './on-workflow-job';
-import { createReconcile, type ReconcileDeps } from './reconcile';
+import { createReconcile, fullScanState, type ReconcileDeps } from './reconcile';
 import type { WebhookHandlers } from './webhook';
 
 /** Builds the real adapters from env. Single tenant: one GitHub App, one Agent37 key. */
@@ -58,6 +59,8 @@ export function createController(env: Env): {
     github,
     agent37,
     settings,
+    activity,
+    fullScan: fullScanState,
     startQueued: (installationId, job) =>
       handleQueued(
         deps,
@@ -81,9 +84,16 @@ export function createController(env: Env): {
     reconcile: createReconcile(reconcileDeps),
     webhook: {
       verify: github.verifyWebhook,
-      queued: (event) => handleQueued(deps, event),
-      inProgress: (event) => handleInProgress(deps, event),
+      queued: (event) => {
+        activity.note(event.installationId, event.repo, Date.now());
+        return handleQueued(deps, event);
+      },
+      inProgress: (event) => {
+        activity.note(event.installationId, event.repo, Date.now());
+        return handleInProgress(deps, event);
+      },
       completed: async ({ installationId, repo, ...event }) => {
+        if (repo !== undefined) activity.note(installationId, repo, Date.now());
         const result = await handleCompleted(deps, { installationId, repo, ...event });
         if (result.kind !== 'deleted' || !result.atLimit) return result;
         const refill = await refillOnce(installationId, () =>

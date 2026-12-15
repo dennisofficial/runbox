@@ -7,6 +7,8 @@ import {
   ADOPT_INTERVAL_MS,
   ADOPT_PASSES,
   createReconcile,
+  FULL_SCAN_INTERVAL_MS,
+  type FullScanState,
   type ReconcileDeps,
 } from '../src/service/reconcile';
 
@@ -73,14 +75,16 @@ const setup = (options: {
   const startedHeads: Array<string | null> = [];
   const sleeps: number[] = [];
   let queuedCalls = 0;
+  const queuedScans: Array<string[] | undefined> = [];
   let clock = NOW;
   const deps: ReconcileDeps = {
     github: {
       async listInstallations() {
         return options.installations ?? [7];
       },
-      async listQueuedJobs() {
+      async listQueuedJobs(input) {
         queuedCalls += 1;
+        queuedScans.push(input?.repos);
         return options.queued ?? [];
       },
       async listRunners({ owner, repo }) {
@@ -145,6 +149,7 @@ const setup = (options: {
       clock += ms;
     },
     queuedCalls: () => queuedCalls,
+    queuedScans: () => queuedScans,
   };
 };
 
@@ -732,5 +737,74 @@ describe('reconcile scoping', () => {
 
     expect(started).toEqual([55]);
     expect(summary.started).toBe(1);
+  });
+});
+
+describe('reconcile scan scope', () => {
+  /** A full-scan clock seeded so the given last time is what the pass sees. */
+  const fullScan = (last: number): FullScanState => {
+    const map = new Map<number, number>([[7, last]]);
+    return {
+      last: (installationId) => map.get(installationId) ?? null,
+      mark: (installationId, now) => void map.set(installationId, now),
+    };
+  };
+  const activityOf = (repos: string[]) => ({ repos: () => repos });
+
+  test('inside the interval, polls only the repos with a live VM', async () => {
+    const { deps, queuedScans } = setup({
+      vms: [vm()],
+      runners: { 'acme/widgets': [] },
+      queued: [queuedJob({ id: 55 })],
+    });
+    deps.fullScan = fullScan(NOW - MINUTE);
+    deps.activity = activityOf([]);
+
+    await createReconcile(deps)(NOW);
+
+    expect(queuedScans()).toEqual([['acme/widgets']]);
+  });
+
+  test('polls nothing inside the interval when no repo is active', async () => {
+    const { deps, queuedScans } = setup({ queued: [queuedJob({ id: 55 })] });
+    deps.fullScan = fullScan(NOW - MINUTE);
+    deps.activity = activityOf([]);
+
+    const summary = await createReconcile(deps)(NOW);
+
+    // The targeted scan has no repos, so readQueued reads nothing: no idle-repo fan-out.
+    expect(queuedScans()).toEqual([]);
+    expect(summary.started).toBe(0);
+  });
+
+  test('runs a full scan with no repo filter once the interval has elapsed', async () => {
+    const { deps, queuedScans } = setup({ queued: [queuedJob({ id: 55 })] });
+    deps.fullScan = fullScan(NOW - FULL_SCAN_INTERVAL_MS);
+    deps.activity = activityOf([]);
+
+    await createReconcile(deps)(NOW);
+
+    expect(queuedScans()).toEqual([undefined]);
+  });
+
+  test('includes a repo with a recent webhook even when it has no VM', async () => {
+    const { deps, queuedScans } = setup({ queued: [queuedJob({ id: 55 })] });
+    deps.fullScan = fullScan(NOW - MINUTE);
+    deps.activity = activityOf(['acme/api']);
+
+    await createReconcile(deps)(NOW);
+
+    expect(queuedScans()).toEqual([['acme/api']]);
+  });
+
+  test('reports the request count and last remaining quota in the summary', async () => {
+    const { deps } = setup({ queued: [queuedJob({ id: 55 })] });
+    deps.github.budget = () => ({ requests: 7, remaining: 4321 });
+    deps.github.resetBudget = () => {};
+
+    const summary = await createReconcile(deps)(NOW);
+
+    expect(summary.requests).toBe(7);
+    expect(summary.remainingRateLimit).toBe(4321);
   });
 });
