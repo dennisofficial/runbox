@@ -94,6 +94,24 @@ describe('createVm error codes', () => {
   });
 });
 
+test('runs commands on the sandbox API and manages VMs on the control API', async () => {
+  const requests: Request[] = [];
+  const agent = client(async (url, init) => {
+    requests.push(new Request(url, init));
+    return Response.json({ exit_code: 0, data: [] });
+  });
+  await agent.exec('vm-1', 'true');
+  await agent.listVms({ prefix: 'runbox-' });
+  const [exec, list] = requests;
+  expect(exec?.url).toBe('https://sandbox.agent37.app/v1/instances/vm-1/exec');
+  expect(exec?.headers.get('X-Agent37-Key')).toBe('test-key');
+  expect(exec?.headers.has('Authorization')).toBe(false);
+  expect(exec?.redirect).toBe('error');
+  expect(list?.url).toBe('https://api.agent37.com/v1/instances?limit=200');
+  expect(list?.headers.get('Authorization')).toBe('Bearer test-key');
+  expect(list?.headers.has('X-Agent37-Key')).toBe(false);
+});
+
 describe('exec timeout', () => {
   test('exec sends the deadline in seconds so a hung probe cannot outlive it', async () => {
     let body: { command?: string; timeout?: number } = {};
