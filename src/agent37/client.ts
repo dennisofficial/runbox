@@ -151,17 +151,25 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     method: string,
     path: string,
     body?: unknown,
-    headers: Record<string, string> = {},
-    retry: (status: number) => boolean = RETRYABLE,
-    signal?: AbortSignal,
+    config: {
+      headers?: Record<string, string>;
+      retry?: (status: number) => boolean;
+      sandbox?: boolean;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<Response> => {
+    const { headers, retry = RETRYABLE, sandbox, signal } = config;
+    const url = sandbox ? 'https://sandbox.agent37.app/v1' : baseUrl;
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const response = await doFetch(`${baseUrl}${path}`, {
+        const response = await doFetch(`${url}${path}`, {
           method,
+          redirect: 'error',
           headers: {
-            authorization: `Bearer ${options.apiKey}`,
+            ...(sandbox
+              ? { 'X-Agent37-Key': options.apiKey }
+              : { authorization: `Bearer ${options.apiKey}` }),
             'content-type': 'application/json',
             ...headers,
           },
@@ -197,8 +205,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
           auto_sleep: false,
           network: 'allow-all',
         },
-        { 'idempotency-key': idempotencyKey },
-        (status) => status === 429,
+        { headers: { 'idempotency-key': idempotencyKey }, retry: (status) => status === 429 },
       );
       if (!response.ok) {
         const text = await response.text();
@@ -223,9 +230,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
         'POST',
         `/instances/${id}/exec`,
         seconds === undefined ? { command } : { command, timeout: seconds },
-        {},
-        () => false,
-        signal,
+        { sandbox: true, retry: () => false, signal },
       );
       if (!response.ok) {
         throw new Agent37Error(
