@@ -114,6 +114,7 @@ const capacityReason = (error: Agent37Error): DeferReason | null => {
  * Metadata ties the VM to its trigger job and to the repo whose runner list reconcile reads it
  * back from. `label` is the runbox routing token, so adoption can count VMs per repo and label.
  * `app_id` scopes the VM to this deployment when two deployments share one Agent37 account.
+ * `service` names the owner on the shared Agent37 account, next to the other services' VMs.
  */
 const metadataFor = (
   jobId: number,
@@ -123,6 +124,7 @@ const metadataFor = (
   appId: number,
 ): Record<string, string> => ({
   runbox: '1',
+  service: 'runbox',
   job_id: String(jobId),
   repo,
   installation_id: String(installationId),

@@ -139,6 +139,7 @@ describe('handleQueued', () => {
     await handleQueued(deps, queuedEvent);
     expect(agent37.created[0]?.metadata).toEqual({
       runbox: '1',
+      service: 'runbox',
       job_id: '42',
       repo: 'acme/widgets',
       installation_id: '7',
@@ -146,6 +147,12 @@ describe('handleQueued', () => {
       app_id: '123',
       vm_type: 'vm',
     });
+  });
+
+  test('marks the VM with its owning service on the shared Agent37 account', async () => {
+    const { agent37, deps } = setup();
+    await handleQueued(deps, queuedEvent);
+    expect(agent37.created[0]?.metadata.service).toBe('runbox');
   });
 
   test('records the performance type in metadata, env and the create call', async () => {

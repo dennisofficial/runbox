@@ -13,7 +13,7 @@ There is no database, no Redis, no dashboard and no auth. All settings are env. 
 Several runbox deployments can share one Agent37 account. Each deployment must set a different `GITHUB_APP_ID` and a different `RUNBOX_TEMPLATE`.
 
 - Every VM carries `app_id` in its Agent37 instance metadata. A deployment counts, reaps, adopts and deletes only the VMs whose `app_id` equals its own `GITHUB_APP_ID`. A VM without `app_id`, or with another id, belongs to another deployment and is left alone.
-- Each deployment syncs its own template, so each uses its own `RUNBOX_TEMPLATE` name.
+- Each deployment syncs its own template, so each uses its own `RUNBOX_TEMPLATE` name. The company's Agent37 account names a template after its owner: runbox uses `runbox-runner`, the same name as the image at `ghcr.io/dennisofficial/runbox-runner`.
 
 ## How it works
 
@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 - The webhook verifies the signature, parses the payload and answers `202` at once. The work runs after the response with Next.js `after()`, so GitHub never drops a slow delivery (its limit is 10 seconds). The route sets `maxDuration` to 300 seconds for that work. Each result or error is one log line, `runbox: <action> job=<id> ...`.
-- A VM is capacity, not a job. Each matching `queued` job creates one VM named `runbox-<github job id>`, but GitHub gives a queued job to any idle runner with the same labels, so that VM may run another job. The runner name equals the VM name. Instance metadata holds `{ runbox, job_id, repo, installation_id, label, app_id }`; `job_id` is only the job that triggered the VM and `app_id` scopes the VM to this deployment. A VM that reconcile adopts for a job whose trigger VM another job took gets a fresh name, `runbox-<job id>-t<30-second time bucket>`, so it never collides with the busy VM; its metadata `job_id` is still that job's id. Two adopters that race for one job in the same bucket pick the same name, so the second one collides (name check, idempotency key or JIT runner name) instead of making a duplicate VM.
+- A VM is capacity, not a job. Each matching `queued` job creates one VM named `runbox-<github job id>`, but GitHub gives a queued job to any idle runner with the same labels, so that VM may run another job. The runner name equals the VM name. Instance metadata holds `{ runbox, service, job_id, repo, installation_id, label, app_id }`; `service` is always `runbox`, so a VM on the shared account names its owner; `job_id` is only the job that triggered the VM and `app_id` scopes the VM to this deployment. A VM that reconcile adopts for a job whose trigger VM another job took gets a fresh name, `runbox-<job id>-t<30-second time bucket>`, so it never collides with the busy VM; its metadata `job_id` is still that job's id. Two adopters that race for one job in the same bucket pick the same name, so the second one collides (name check, idempotency key or JIT runner name) instead of making a duplicate VM.
 - A second `queued` event for the same job id does not create a second VM: the name lookup and the `Idempotency-Key: runbox-<job id>` header both guard it. A duplicate-create conflict counts as already started. A job whose labels are not `runbox` is skipped before any GitHub or Agent37 call.
 - When Agent37 answers `instance_limit_reached` (account memory quota) or `no_capacity`, or `RUNBOX_MAX_VMS` is reached, the job is deferred: it stays queued on GitHub and reconcile starts it, oldest first, when capacity frees.
 - A `completed` event deletes the VM named by `workflow_job.runner_name` (the VM that ran the job); a delete `404` (already gone) is a success. A job cancelled before it got a runner deletes nothing. When the live VMs were at `RUNBOX_MAX_VMS` before that delete, a job may be waiting for the freed slot, so the same event runs one adopt pass for its installation and starts the oldest waiting job at once. On one warm instance, completions that arrive during a refill share one follow-up refill.
@@ -78,10 +78,12 @@ The template is kept in step with that digest automatically. `scripts/ensure-tem
 Run it by hand for a first setup:
 
 ```bash
-AGENT37_API_KEY=... RUNBOX_TEMPLATE=runbox-ubuntu bun run ensure-template
+AGENT37_API_KEY=... RUNBOX_TEMPLATE=runbox-runner bun run ensure-template
 ```
 
 Set `RUNBOX_TEMPLATE` to that template name in the deployment. A stock template also works (the VM then downloads the runner), but the image removes the ~34 s download from each cold start and supplies tools such as `unzip` that a job expects at the command line.
+
+To rename a deployment's template, set `RUNBOX_TEMPLATE` to the new name and redeploy: the `build` step creates the new template from the pinned image before `next build`, so no VM is ever created against a name the account lacks. VMs already running on the old template keep working; runbox finds and deletes them by VM name and metadata, not by template, so the old template can be removed from Agent37 once no VM from it is live.
 
 ## Register the GitHub App
 
@@ -108,7 +110,7 @@ Every value is required unless the row says optional. There are no other default
 | `GITHUB_APP_PRIVATE_KEY`    | App private key (PEM; `\n` escapes are accepted)                                                              |
 | `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                                                                        |
 | `AGENT37_API_KEY`           | Agent37 workspace API key                                                                                     |
-| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image)                                                         |
+| `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image), named `runbox-runner` for this deployment              |
 | `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                                                                   |
 | `RUNBOX_PERF_MODE`          | Optional: `always`, `schedule` or `off` for the VM type of a new VM; unset = `off`                            |
 | `RUNBOX_PERF_SCHEDULE`      | Window for `schedule` mode: `<days> <HH:MM>-<HH:MM> <IANA zone>`, e.g. `Mon-Fri 08:00-19:00 America/New_York` |
