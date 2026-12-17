@@ -4,8 +4,8 @@
  * pre-installed runner, print timings, delete the VM in a finally block and confirm with a list
  * call.
  *
- * Usage: RUNBOX_TEMPLATE=runbox-ubuntu AGENT37_API_KEY=... bun scripts/smoke-live.ts
- *        (or pass --template runbox-ubuntu)
+ * Usage: RUNBOX_TEMPLATE=runbox-runner AGENT37_API_KEY=... bun scripts/smoke-live.ts
+ *        (or pass --template runbox-runner)
  * Never prints the key. Names the VM runbox-smoke-<timestamp>.
  */
 import { createAgent37Client } from '../src/agent37/client';
@@ -35,6 +35,7 @@ const stamp = Date.now();
 const name = `runbox-smoke-${stamp}`;
 const metadata = {
   runbox: '1',
+  service: 'runbox',
   job_id: String(stamp),
   repo: 'smoke/smoke',
   installation_id: '0',
