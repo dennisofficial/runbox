@@ -14,6 +14,7 @@ Several runbox deployments can share one Agent37 account. Each deployment must s
 
 - Every VM carries `app_id` in its Agent37 instance metadata. A deployment counts, reaps, adopts and deletes only the VMs whose `app_id` equals its own `GITHUB_APP_ID`. A VM without `app_id`, or with another id, belongs to another deployment and is left alone.
 - Each deployment syncs its own template, so each uses its own `RUNBOX_TEMPLATE` name.
+- The instance list is read newest first and is shared by every deployment in the workspace. The client follows a continuation page when Agent37 returns one, up to 50 pages. A list it cannot complete raises an error rather than returning a partial fleet, because a missing VM reads as a deleted one and would leak its runner and its paid VM.
 
 ## How it works
 

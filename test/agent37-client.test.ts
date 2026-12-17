@@ -112,6 +112,94 @@ test('runs commands on the sandbox API and manages VMs on the control API', asyn
   expect(list?.headers.has('X-Agent37-Key')).toBe(false);
 });
 
+describe('listVms paging', () => {
+  const instance = (id: string, name: string) => ({ id, name, status: 'running' });
+
+  test('finds a runbox vm that is only on a later page', async () => {
+    const pages = [
+      { data: [instance('ci-a', 'ci-a'), instance('ci-b', 'ci-b')], next_cursor: 'page-2' },
+      { data: [instance('vm-2', 'runbox-2')] },
+    ];
+    const urls: string[] = [];
+    let call = 0;
+    const agent = client(async (url) => {
+      urls.push(String(url));
+      return Response.json(pages[call++] ?? { data: [] });
+    });
+
+    const vms = await agent.listVms({ prefix: 'runbox-' });
+
+    expect(vms.map((vm) => vm.id)).toEqual(['vm-2']);
+    expect(urls).toHaveLength(2);
+    expect(urls[1]).toContain('cursor=page-2');
+  });
+
+  test('follows an absolute next url', async () => {
+    const urls: string[] = [];
+    let call = 0;
+    const agent = client(async (url) => {
+      urls.push(String(url));
+      call += 1;
+      return call === 1
+        ? Response.json({
+            data: [instance('ci-a', 'ci-a')],
+            next: 'https://api.agent37.com/v1/instances?limit=200&cursor=x1',
+          })
+        : Response.json({ data: [instance('vm-9', 'runbox-9')] });
+    });
+
+    const vms = await agent.listVms({ prefix: 'runbox-' });
+
+    expect(vms.map((vm) => vm.id)).toEqual(['vm-9']);
+    expect(urls[1]).toBe('https://api.agent37.com/v1/instances?limit=200&cursor=x1');
+  });
+
+  test('stops after the page bound instead of listing forever', async () => {
+    let pages = 0;
+    const agent = client(async () => {
+      pages += 1;
+      return Response.json({
+        data: [instance(`vm-${pages}`, `runbox-${pages}`)],
+        next_cursor: `c${pages}`,
+      });
+    });
+
+    const error = await errorFrom(agent.listVms({ prefix: 'runbox-' }));
+
+    expect(pages).toBe(50);
+    expect(error.message).toContain('more than 50 pages');
+  });
+
+  test('fails when has_more comes without a cursor', async () => {
+    const agent = client(async () => Response.json({ data: [], has_more: true }));
+    const error = await errorFrom(agent.listVms({ prefix: 'runbox-' }));
+    expect(error.message).toContain('has_more');
+  });
+
+  test('fails at once when a page adds nothing new', async () => {
+    const agent = client(async () =>
+      Response.json({ data: [instance('ci-a', 'ci-a')], next_cursor: 'same' }),
+    );
+    const error = await errorFrom(agent.listVms({ prefix: 'runbox-' }));
+    expect(error.message).toContain('added no new instances');
+  });
+
+  test('throws for a non-ok page instead of returning a partial list', async () => {
+    let call = 0;
+    const agent = client(async () => {
+      call += 1;
+      if (call === 1) {
+        return Response.json({ data: [instance('ci-a', 'ci-a')], next_cursor: 'page-2' });
+      }
+      return new Response('boom', { status: 500 });
+    });
+
+    const error = await errorFrom(agent.listVms({ prefix: 'runbox-' }));
+
+    expect(error.status).toBe(500);
+  });
+});
+
 describe('exec timeout', () => {
   test('exec sends the deadline in seconds so a hung probe cannot outlive it', async () => {
     let body: { command?: string; timeout?: number } = {};

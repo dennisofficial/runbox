@@ -101,13 +101,39 @@ const instanceSchema = z.object({
   metadata: z.record(z.string(), z.string()).nullish(),
 });
 
-const listSchema = z.object({ data: z.array(instanceSchema) });
+/**
+ * The list response. The API documents no continuation today (probed 2026-12-17: `limit`, `cursor`,
+ * `offset` and `page` are ignored and no `Link` or `x-next` header is sent), but the optional
+ * fields are read so a continuation the API starts sending is followed instead of truncated.
+ */
+const listSchema = z.object({
+  data: z.array(instanceSchema),
+  next: z.string().nullish(),
+  next_cursor: z.string().nullish(),
+  has_more: z.boolean().nullish(),
+});
+
+const PAGE_SIZE = 200;
+/** 10,000 instances: far above any workspace, so stopping earlier means the API is not advancing. */
+const MAX_PAGES = 50;
 
 const execSchema = z.object({
   exit_code: z.number(),
   stdout: z.string().default(''),
   stderr: z.string().default(''),
 });
+
+/** The next list request, or null when the response carries no continuation. */
+const nextListPath = (page: z.infer<typeof listSchema>): string | null => {
+  if (typeof page.next === 'string' && page.next !== '') {
+    const url = new URL(page.next, 'https://api.agent37.com/v1/');
+    return `${url.pathname.replace(/^\/v1/, '')}${url.search}`;
+  }
+  if (typeof page.next_cursor === 'string' && page.next_cursor !== '') {
+    return `/instances?limit=${PAGE_SIZE}&cursor=${encodeURIComponent(page.next_cursor)}`;
+  }
+  return null;
+};
 
 const toVm = (input: z.infer<typeof instanceSchema>, fallbackName: string): Agent37Vm => ({
   id: input.id,
@@ -253,17 +279,46 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     },
 
     async listVms({ prefix }) {
-      const response = await request('GET', '/instances?limit=200');
-      if (!response.ok) {
-        throw new Agent37Error(
-          `agent37 list -> ${response.status} ${await response.text()}`,
-          response.status,
-        );
+      // The workspace is shared with other deployments and services, so a single page can hold
+      // none of this deployment's VMs while they still exist on later pages.
+      const vms: Agent37Vm[] = [];
+      const seen = new Set<string>();
+      let path = `/instances?limit=${PAGE_SIZE}`;
+      for (let page = 1; ; page += 1) {
+        const response = await request('GET', path);
+        if (!response.ok) {
+          throw new Agent37Error(
+            `agent37 list -> ${response.status} ${await response.text()}`,
+            response.status,
+          );
+        }
+        const parsed = listSchema.parse(await response.json());
+        let added = 0;
+        for (const instance of parsed.data) {
+          if (seen.has(instance.id)) continue;
+          seen.add(instance.id);
+          added += 1;
+          if (instance.name?.startsWith(prefix) ?? false) vms.push(toVm(instance, ''));
+        }
+        const next = nextListPath(parsed);
+        if (next === null) {
+          // A partial list would make callers think VMs are gone, so refuse to guess.
+          if (parsed.has_more === true) {
+            throw new Agent37Error('agent37 list -> has_more without a cursor', response.status);
+          }
+          return vms;
+        }
+        if (added === 0) {
+          throw new Agent37Error(
+            `agent37 list -> page ${page} added no new instances`,
+            response.status,
+          );
+        }
+        if (page === MAX_PAGES) {
+          throw new Agent37Error(`agent37 list -> more than ${MAX_PAGES} pages`, response.status);
+        }
+        path = next;
       }
-      const parsed = listSchema.parse(await response.json());
-      return parsed.data
-        .filter((instance) => instance.name?.startsWith(prefix) ?? false)
-        .map((instance) => toVm(instance, ''));
     },
 
     async getTemplate(name) {
