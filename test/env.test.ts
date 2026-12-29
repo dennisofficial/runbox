@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { repoMaxVms } from '../src/core/repo-limit';
 import { loadEnv } from '../src/env';
 
 const base = {
@@ -19,6 +20,24 @@ describe('loadEnv RUNBOX_POOL', () => {
 
   test('exposes no RUNBOX_POOL on the parsed env', () => {
     expect('RUNBOX_POOL' in loadEnv({ ...base, RUNBOX_POOL: '2xrunbox' })).toBe(false);
+  });
+});
+
+describe('loadEnv RUNBOX_REPO_MAX_VMS', () => {
+  test('unset means no repo has a limit of its own', () => {
+    expect(repoMaxVms(loadEnv(base).repoLimits, 'acme/widgets')).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  test('parses the default and the repo entries', () => {
+    const { repoLimits } = loadEnv({ ...base, RUNBOX_REPO_MAX_VMS: '4,acme/widgets=8' });
+    expect(repoMaxVms(repoLimits, 'acme/widgets')).toBe(8);
+    expect(repoMaxVms(repoLimits, 'acme/other')).toBe(4);
+  });
+
+  test('rejects a malformed value at startup', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_REPO_MAX_VMS: 'acme=lots' })).toThrow(
+      'invalid runbox environment: RUNBOX_REPO_MAX_VMS',
+    );
   });
 });
 

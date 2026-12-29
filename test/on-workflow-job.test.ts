@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../src/agent37/client';
+import { NO_REPO_LIMITS, parseRepoLimits } from '../src/core/repo-limit';
 import {
   BOOTSTRAP_TIMEOUT_MS,
   type ControllerDeps,
@@ -70,6 +71,7 @@ const setup = (
   const jitCalls: Array<{ name: string; labels: string[] }> = [];
   const settings: ControllerSettings = {
     maxVms: 10,
+    repoLimits: NO_REPO_LIMITS,
     allowPublicRepos: false,
     appId: 123,
     perf: { mode: 'off' },
@@ -260,6 +262,49 @@ describe('handleQueued', () => {
     });
     expect(result).toEqual({ kind: 'deferred', reason: 'max-vms' });
     expect(agent37.created).toHaveLength(1);
+  });
+
+  test('defers a job over the limit of its repo and still starts one of another repo', async () => {
+    const { agent37, jitCalls, deps } = setup({
+      settings: { repoLimits: parseRepoLimits('acme/widgets=1') },
+    });
+    await handleQueued(deps, queuedEvent);
+    const sameRepo = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
+    const otherRepo = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 44, labels: ['runbox'] },
+      repo: 'acme/other',
+    });
+    expect(sameRepo).toEqual({ kind: 'deferred', reason: 'repo-max-vms' });
+    expect(otherRepo.kind).toBe('started');
+    expect(agent37.created).toHaveLength(2);
+    expect(jitCalls.map((call) => call.name)).toEqual(['runbox-42', 'runbox-44']);
+  });
+
+  test('a create that races past the limit of its repo deletes itself and its runner', async () => {
+    const agent37 = fakeAgent37();
+    const realList = agent37.listVms.bind(agent37);
+    let calls = 0;
+    agent37.listVms = async (input) => {
+      calls += 1;
+      if (calls === 3) return [];
+      return realList(input);
+    };
+    const { deps, deletedRunners } = setup({
+      agent37,
+      settings: { repoLimits: parseRepoLimits('1') },
+    });
+    await handleQueued(deps, queuedEvent);
+    const second = await handleQueued(deps, {
+      ...queuedEvent,
+      job: { id: 43, labels: ['runbox'] },
+    });
+    expect(second).toEqual({ kind: 'deferred', reason: 'repo-max-vms' });
+    expect(deletedRunners).toEqual([{ repo: 'acme/widgets', name: 'runbox-43' }]);
+    expect((await realList({ prefix: 'runbox-' })).map((vm) => vm.name)).toEqual(['runbox-42']);
   });
 
   test('a create that races past the pre-check deletes itself when over the limit', async () => {
@@ -700,6 +745,16 @@ describe('handleCompleted', () => {
       job: { startedAt: null, completedAt: null },
     });
     expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-99', minutes: 0, atLimit: false });
+  });
+
+  test('reports a freed slot when the repo was at its own limit', async () => {
+    const { deps } = setup({ settings: { repoLimits: parseRepoLimits('1') } });
+    await handleQueued(deps, queuedEvent);
+    const result = await handleCompleted(deps, {
+      runnerName: 'runbox-42',
+      job: { startedAt: null, completedAt: null },
+    });
+    expect(result).toEqual({ kind: 'deleted', vmName: 'runbox-42', minutes: 0, atLimit: true });
   });
 
   test('reports a freed slot when the live VMs were at the max-VMs limit', async () => {

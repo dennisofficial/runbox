@@ -18,11 +18,21 @@ const base = {
   maxVms: 10,
   allowPublicRepos: false,
   runningVmCount: 0,
+  repoMaxVms: Number.POSITIVE_INFINITY,
+  repoRunningVmCount: 0,
   repoIsPublic: false,
   runFromFork: false,
 };
 
 describe('decideQueued', () => {
+  test('skips a job whose repo is at its own limit while the deployment has room', () => {
+    expect(decideQueued({ ...base, repoMaxVms: 2, repoRunningVmCount: 2 })).toEqual({
+      kind: 'skip',
+      reason: 'repo-max-vms',
+    });
+    expect(decideQueued({ ...base, repoMaxVms: 2, repoRunningVmCount: 1 }).kind).toBe('start');
+  });
+
   test('starts a private repo job with a runbox label', () => {
     expect(decideQueued(base)).toEqual({ kind: 'start', spec: { cpu: 4, mem: 8, disk: 30 } });
   });
@@ -348,14 +358,34 @@ describe('decideAdopt', () => {
 });
 
 describe('planAdopt', () => {
-  const queued = (id: number, label = 'runbox'): QueuedMatch => ({
+  const repoFreeSlots = () => Number.POSITIVE_INFINITY;
+  const queued = (id: number, label = 'runbox', repo = 'acme/widgets'): QueuedMatch => ({
     id,
-    repo: 'acme/widgets',
+    repo,
     label,
   });
 
+  test('passes over a full repo, so a newer job of another repo still starts', () => {
+    const slots: Record<string, number> = { 'acme/busy': 1, 'acme/widgets': 5 };
+    expect(
+      planAdopt({
+        queued: [
+          queued(1, 'runbox', 'acme/busy'),
+          queued(2, 'runbox', 'acme/busy'),
+          queued(3),
+          queued(4),
+        ],
+        supply: [],
+        freeSlots: 2,
+        repoFreeSlots: (repo) => slots[repo] ?? 0,
+      }),
+    ).toEqual({ start: [1, 3], waiting: 2 });
+  });
+
   test('starts every uncovered job when there are enough free slots', () => {
-    expect(planAdopt({ queued: [queued(1), queued(2)], supply: [], freeSlots: 5 })).toEqual({
+    expect(
+      planAdopt({ queued: [queued(1), queued(2)], supply: [], freeSlots: 5, repoFreeSlots }),
+    ).toEqual({
       start: [1, 2],
       waiting: 0,
     });
@@ -367,19 +397,20 @@ describe('planAdopt', () => {
         queued: [queued(1), queued(2, 'runbox/cpu=8'), queued(3), queued(4)],
         supply: [],
         freeSlots: 2,
+        repoFreeSlots,
       }),
     ).toEqual({ start: [1, 2], waiting: 2 });
   });
 
   test('starts nothing when no slot is free', () => {
-    expect(planAdopt({ queued: [queued(1)], supply: [], freeSlots: 0 })).toEqual({
+    expect(planAdopt({ queued: [queued(1)], supply: [], freeSlots: 0, repoFreeSlots })).toEqual({
       start: [],
       waiting: 1,
     });
   });
 
   test('a negative free-slot count (VMs over the limit) starts nothing', () => {
-    expect(planAdopt({ queued: [queued(1)], supply: [], freeSlots: -3 })).toEqual({
+    expect(planAdopt({ queued: [queued(1)], supply: [], freeSlots: -3, repoFreeSlots })).toEqual({
       start: [],
       waiting: 1,
     });
