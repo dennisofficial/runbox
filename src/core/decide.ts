@@ -9,7 +9,10 @@ export type QueuedJob = {
 
 export type QueuedDecision =
   | { kind: 'start'; spec: RunnerSpec }
-  | { kind: 'skip'; reason: 'fork' | 'no-label' | 'public-repo-blocked' | 'max-vms' };
+  | { kind: 'skip'; reason: 'fork' | 'no-label' | 'public-repo-blocked' | MaxVmsReason };
+
+/** Which limit a job waits for: the deployment's, or the one of its own repo. */
+export type MaxVmsReason = 'max-vms' | 'repo-max-vms';
 
 /**
  * A run is from a fork when its head repository is not this repository. GitHub sends a null
@@ -28,6 +31,9 @@ export function decideQueued(input: {
   maxVms: number;
   allowPublicRepos: boolean;
   runningVmCount: number;
+  /** The limit of this job's repo; Infinity when it has none. */
+  repoMaxVms: number;
+  repoRunningVmCount: number;
   repoIsPublic: boolean;
   runFromFork: boolean;
 }): QueuedDecision {
@@ -39,6 +45,9 @@ export function decideQueued(input: {
   }
   if (input.runningVmCount >= input.maxVms) {
     return { kind: 'skip', reason: 'max-vms' };
+  }
+  if (input.repoRunningVmCount >= input.repoMaxVms) {
+    return { kind: 'skip', reason: 'repo-max-vms' };
   }
   return { kind: 'start', spec };
 }
@@ -207,15 +216,27 @@ export function decideAdopt(input: { queued: QueuedMatch[]; supply: VmSupply[] }
 }
 
 /**
- * Adoption within the free VM slots (`maxVms` minus the live VMs). Starts the oldest uncovered
- * jobs that fit; `waiting` counts the uncovered jobs that must wait for a slot to free.
+ * Adoption within the free VM slots (`maxVms` minus the live VMs) and the free slots of each repo.
+ * Starts the oldest uncovered jobs that fit, and passes over a job whose repo is full, so one busy
+ * repo does not hold up the others. `waiting` counts the uncovered jobs that must wait for a slot.
  */
 export function planAdopt(input: {
   queued: QueuedMatch[];
   supply: VmSupply[];
   freeSlots: number;
+  repoFreeSlots(repo: string): number;
 }): { start: number[]; waiting: number } {
   const uncovered = decideAdopt({ queued: input.queued, supply: input.supply });
-  const start = uncovered.slice(0, Math.max(0, input.freeSlots));
+  const repoOf = new Map(input.queued.map((job) => [job.id, job.repo]));
+  const startedByRepo = new Map<string, number>();
+  const start: number[] = [];
+  for (const id of uncovered) {
+    if (start.length >= input.freeSlots) break;
+    const repo = repoOf.get(id) ?? '';
+    const started = startedByRepo.get(repo) ?? 0;
+    if (started >= input.repoFreeSlots(repo)) continue;
+    startedByRepo.set(repo, started + 1);
+    start.push(id);
+  }
   return { start, waiting: uncovered.length - start.length };
 }

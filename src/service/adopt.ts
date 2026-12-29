@@ -9,6 +9,7 @@ import {
   type VmSupply,
 } from '../core/decide';
 import { parseRunsOn, runboxLabel } from '../core/label';
+import { repoMaxVms, vmsOfRepo } from '../core/repo-limit';
 import { ownedVms } from '../core/scope';
 import type { GithubJob } from '../github/app';
 import { activity } from './activity';
@@ -210,11 +211,13 @@ export async function adoptFromQueued(
   const read = await readFleet(deps, summary.errors);
   const fleet = { ...read, vms: read.vms.filter((vm) => !input.exclude?.has(vm.id)) };
   const supply = buildSupply(fleet, input.now);
-  const live = fleet.vms.filter((vm) => vm.status !== 'stopped').length;
-  let freeSlots = deps.settings.maxVms - live;
+  const live = fleet.vms.filter((vm) => vm.status !== 'stopped');
+  let freeSlots = deps.settings.maxVms - live.length;
+  const repoFreeSlots = (repo: string) =>
+    repoMaxVms(deps.settings.repoLimits, repo) - vmsOfRepo(live, repo).length;
 
   for (const [installationId, { matches, byId }] of queuedBy) {
-    const plan = planAdopt({ queued: matches, supply, freeSlots });
+    const plan = planAdopt({ queued: matches, supply, freeSlots, repoFreeSlots });
     freeSlots -= plan.start.length;
     summary.waiting += plan.waiting;
     const jobs = plan.start.flatMap((id) => byId.get(id) ?? []);

@@ -39,6 +39,7 @@ export function createController(env: Env): {
   });
   const settings: ControllerSettings = {
     maxVms: env.RUNBOX_MAX_VMS,
+    repoLimits: env.repoLimits,
     allowPublicRepos: env.RUNBOX_ALLOW_PUBLIC_REPOS,
     appId: env.GITHUB_APP_ID,
     perf: env.perfSetting,

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parsePerfSchedule } from './core/perf-schedule';
+import { NO_REPO_LIMITS, parseRepoLimits, type RepoLimits } from './core/repo-limit';
 import type { PerfSetting } from './core/vm-type';
 
 /** Every value is required unless it says otherwise: a missing required value is a startup error. */
@@ -12,6 +13,8 @@ const envSchema = z
     AGENT37_API_KEY: z.string().min(1),
     RUNBOX_TEMPLATE: z.string().min(1),
     RUNBOX_MAX_VMS: z.coerce.number().int().positive(),
+    // Optional: limits per repo under RUNBOX_MAX_VMS; unset means only RUNBOX_MAX_VMS applies.
+    RUNBOX_REPO_MAX_VMS: z.string().optional(),
     // Optional: how a new VM picks its type; unset means every VM is a plain `vm`.
     RUNBOX_PERF_MODE: z.enum(['always', 'schedule', 'off']).optional(),
     // Required only for `schedule`; validated whenever it is set, even if the mode ignores it.
@@ -20,6 +23,17 @@ const envSchema = z
     CRON_SECRET: z.string().min(1),
   })
   .superRefine((data, ctx) => {
+    if (data.RUNBOX_REPO_MAX_VMS !== undefined) {
+      try {
+        parseRepoLimits(data.RUNBOX_REPO_MAX_VMS);
+      } catch (error) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['RUNBOX_REPO_MAX_VMS'],
+          message: (error as Error).message,
+        });
+      }
+    }
     if (data.RUNBOX_PERF_SCHEDULE !== undefined) {
       try {
         parsePerfSchedule(data.RUNBOX_PERF_SCHEDULE);
@@ -42,7 +56,7 @@ const envSchema = z
 
 type ParsedEnv = z.infer<typeof envSchema>;
 
-export type Env = ParsedEnv & { perfSetting: PerfSetting };
+export type Env = ParsedEnv & { perfSetting: PerfSetting; repoLimits: RepoLimits };
 
 const perfSettingFrom = (data: ParsedEnv): PerfSetting => {
   const setting = data.RUNBOX_PERF_MODE ?? 'off';
@@ -63,5 +77,9 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     // Vercel and .env files both ship PEM keys with escaped newlines.
     GITHUB_APP_PRIVATE_KEY: parsed.data.GITHUB_APP_PRIVATE_KEY.replace(/\\n/g, '\n'),
     perfSetting: perfSettingFrom(parsed.data),
+    repoLimits:
+      parsed.data.RUNBOX_REPO_MAX_VMS === undefined
+        ? NO_REPO_LIMITS
+        : parseRepoLimits(parsed.data.RUNBOX_REPO_MAX_VMS),
   };
 }

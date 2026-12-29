@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { Agent37Port, Agent37Vm } from '../src/agent37/client';
+import { NO_REPO_LIMITS, parseRepoLimits } from '../src/core/repo-limit';
 import type { GithubJob } from '../src/github/app';
 import { fillFreedSlot } from '../src/service/adopt';
 import type { ControllerSettings, QueuedResult } from '../src/service/on-workflow-job';
@@ -102,6 +103,7 @@ const setup = (options: {
     agent37,
     settings: {
       maxVms: 10,
+      repoLimits: NO_REPO_LIMITS,
       allowPublicRepos: false,
       appId: 123,
       perf: { mode: 'off' },
@@ -529,6 +531,20 @@ describe('reconcile adopt within the free slots', () => {
     });
     await createReconcile(deps)(NOW);
     expect(started).toEqual([55]);
+  });
+
+  test('counts the live VMs of a repo against its own limit', async () => {
+    const { started, deps } = setup({
+      vms: [busyVm(90)],
+      runners: { 'acme/widgets': [{ id: 11, name: 'runbox-90', busy: true }] },
+      queued: [
+        queuedJob({ id: 55, createdAt: NOW - MINUTE }),
+        queuedJob({ id: 56, createdAt: NOW, repo: 'other' }),
+      ],
+      settings: { repoLimits: parseRepoLimits('1') },
+    });
+    await createReconcile(deps)(NOW);
+    expect(started).toEqual([56]);
   });
 
   test('adopts again within the minute while a job waits for a slot', async () => {

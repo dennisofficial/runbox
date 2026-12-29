@@ -1,7 +1,8 @@
 import { Agent37Error, type Agent37Port, type Agent37Vm } from '../agent37/client';
-import { decideQueued } from '../core/decide';
+import { decideQueued, type MaxVmsReason } from '../core/decide';
 import { parseRunsOn, type RunnerSpec, runboxLabel } from '../core/label';
 import { isBeyondMaxVms } from '../core/limit';
+import { type RepoLimits, repoMaxVms, vmsOfRepo } from '../core/repo-limit';
 import { ownedVms } from '../core/scope';
 import { chooseVmType, type PerfSetting, type VmType } from '../core/vm-type';
 import type { GithubJobDetail } from '../github/app';
@@ -15,6 +16,8 @@ export const BOOTSTRAP_TIMEOUT_MS = 120_000;
 
 export type ControllerSettings = {
   maxVms: number;
+  /** Limits per repo, under `maxVms`, from `RUNBOX_REPO_MAX_VMS`. */
+  repoLimits: RepoLimits;
   allowPublicRepos: boolean;
   /** This deployment's GitHub App id. VMs are scoped by it on one shared Agent37 account. */
   appId: number;
@@ -76,7 +79,7 @@ export type QueuedResult =
   | { kind: 'skipped'; reason: string }
   | { kind: 'deferred'; reason: DeferReason };
 
-export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'max-vms' | 'fork-check';
+export type DeferReason = 'agent37-quota' | 'agent37-capacity' | 'fork-check' | MaxVmsReason;
 
 /**
  * The webhook names a VM after its job so a duplicate `queued` event maps to the same VM. A VM
@@ -179,16 +182,22 @@ export async function handleQueued(
     return defer(event.job.id, 'fork-check');
   }
 
+  const running = owned.filter((vm) => vm.status !== 'stopped');
+  const repoLimit = repoMaxVms(deps.settings.repoLimits, event.repo);
   const decision = decideQueued({
     job: event.job,
     maxVms: deps.settings.maxVms,
     allowPublicRepos: deps.settings.allowPublicRepos,
-    runningVmCount: owned.filter((vm) => vm.status !== 'stopped').length,
+    runningVmCount: running.length,
+    repoMaxVms: repoLimit,
+    repoRunningVmCount: vmsOfRepo(running, event.repo).length,
     repoIsPublic: event.repoIsPublic,
     runFromFork,
   });
   if (decision.kind === 'skip') {
-    if (decision.reason === 'max-vms') return defer(event.job.id, 'max-vms');
+    if (decision.reason === 'max-vms' || decision.reason === 'repo-max-vms') {
+      return defer(event.job.id, decision.reason);
+    }
     return { kind: 'skipped', reason: decision.reason };
   }
 
@@ -287,10 +296,23 @@ export async function handleQueued(
     await deps.agent37.listVms({ prefix: RUNBOX_VM_PREFIX }),
     deps.settings.appId,
   ).filter((candidate) => candidate.status !== 'stopped');
-  if (isBeyondMaxVms({ vms: ranked, maxVms: deps.settings.maxVms, selfName: vmName })) {
+  const beyond: MaxVmsReason | null = isBeyondMaxVms({
+    vms: ranked,
+    maxVms: deps.settings.maxVms,
+    selfName: vmName,
+  })
+    ? 'max-vms'
+    : isBeyondMaxVms({
+          vms: vmsOfRepo(ranked, event.repo),
+          maxVms: repoLimit,
+          selfName: vmName,
+        })
+      ? 'repo-max-vms'
+      : null;
+  if (beyond !== null) {
     await deps.agent37.deleteVm(vm.id);
     await discardJit();
-    return defer(event.job.id, 'max-vms');
+    return defer(event.job.id, beyond);
   }
 
   const script = await deps.agent37.exec(vm.id, bootstrapCommand(deps.bootstrapScript), {
@@ -383,7 +405,10 @@ export type CompletedEvent = {
 };
 
 export type CompletedResult =
-  /** `atLimit`: the live VMs were at `maxVms` before this delete, so a deferred job may now fit. */
+  /**
+   * `atLimit`: the live VMs were at `maxVms`, or those of this repo at its own limit, before this
+   * delete, so a deferred job may now fit.
+   */
   | { kind: 'deleted'; vmName: string; minutes: number; atLimit: boolean }
   | { kind: 'skipped'; reason: string };
 
@@ -412,7 +437,11 @@ export async function handleCompleted(
     deps.settings.appId,
   );
   const vm = vms.find((candidate) => candidate.name === runnerName);
-  const live = vms.filter((candidate) => candidate.status !== 'stopped').length;
+  const live = vms.filter((candidate) => candidate.status !== 'stopped');
+  const repo = vm?.metadata?.repo;
+  const repoAtLimit =
+    repo !== undefined &&
+    vmsOfRepo(live, repo).length >= repoMaxVms(deps.settings.repoLimits, repo);
   if (vm !== undefined) {
     await deps.agent37.deleteVm(vm.id);
   }
@@ -423,7 +452,7 @@ export async function handleCompleted(
     kind: 'deleted',
     vmName: runnerName,
     minutes,
-    atLimit: vm !== undefined && live >= deps.settings.maxVms,
+    atLimit: vm !== undefined && (live.length >= deps.settings.maxVms || repoAtLimit),
   };
 }
 
