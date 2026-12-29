@@ -190,11 +190,20 @@ link_baked_tools() {
   done
 }
 
+# The runner runs as root, and the base image writes an /etc/sudoers that names only the sudo group,
+# so \`sudo\` in a job fails with "root is not in the sudoers file". GitHub's own machines allow it.
+allow_root_sudo() {
+  command -v sudo >/dev/null 2>&1 || return 0
+  sudo -n true >/dev/null 2>&1 && return 0
+  echo 'root ALL=(ALL:ALL) NOPASSWD:ALL' >> "\${RUNBOX_SUDOERS:-/etc/sudoers}"
+}
+
 # Start the runner first. The image entrypoint starts dockerd at boot and the docker shim blocks
 # until the daemon answers, so docker readiness never holds the runner back. A job that needs
 # docker calls it and waits there instead.
 choose_runner
 setup_usage_hooks
+allow_root_sudo
 
 if [ "\${RUNBOX_PREPARE_ONLY:-}" = "1" ]; then
   echo "RUNBOX_PREPARE_OK"

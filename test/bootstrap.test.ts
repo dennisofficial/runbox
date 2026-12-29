@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   writeFileSync,
 } from 'node:fs';
@@ -37,7 +38,28 @@ function makeBaked(baked: string, versions: string[]) {
   }
 }
 
+function runAllowSudo(sudoExitCode: number): string {
+  const match = BOOTSTRAP_SCRIPT.match(/allow_root_sudo\(\) \{[\s\S]*?\n\}\n/);
+  if (!match) throw new Error('allow_root_sudo is missing from BOOTSTRAP_SCRIPT');
+  const dir = mkdtempSync(join(tmpdir(), 'runbox-sudo-'));
+  const sudoers = join(dir, 'sudoers');
+  writeFileSync(sudoers, '%sudo ALL=(ALL:ALL) NOPASSWD:ALL\n');
+  writeFileSync(join(dir, 'sudo'), `#!/bin/sh\nexit ${sudoExitCode}\n`, { mode: 0o755 });
+  const result = Bun.spawnSync(['bash', '-c', `set -Eeuo pipefail\n${match[0]}allow_root_sudo\n`], {
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, RUNBOX_SUDOERS: sudoers },
+  });
+  expect(result.exitCode).toBe(0);
+  return readFileSync(sudoers, 'utf8');
+}
+
 describe('bootstrap script', () => {
+  test('lets root use sudo when the image refuses it, and changes nothing otherwise', () => {
+    expect(runAllowSudo(1)).toBe(
+      '%sudo ALL=(ALL:ALL) NOPASSWD:ALL\nroot ALL=(ALL:ALL) NOPASSWD:ALL\n',
+    );
+    expect(runAllowSudo(0)).toBe('%sudo ALL=(ALL:ALL) NOPASSWD:ALL\n');
+  });
+
   test('matches src/runner/bootstrap.sh byte for byte', async () => {
     const file = await Bun.file(new URL('../src/runner/bootstrap.sh', import.meta.url)).text();
     expect(BOOTSTRAP_SCRIPT).toBe(file);
