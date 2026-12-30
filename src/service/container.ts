@@ -36,6 +36,7 @@ export function createController(env: Env): {
   const agent37 = createAgent37Client({
     apiKey: env.AGENT37_API_KEY,
     template: env.RUNBOX_TEMPLATE,
+    registryAuth: env.registryAuth,
   });
   const settings: ControllerSettings = {
     maxVms: env.RUNBOX_MAX_VMS,

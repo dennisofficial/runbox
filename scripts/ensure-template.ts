@@ -3,10 +3,11 @@
  * (before `next build`), so a deploy never goes live with a template it could not set, and it can
  * be run by hand for a first manual setup.
  *
- * Needs RUNBOX_TEMPLATE and AGENT37_API_KEY. With no AGENT37_API_KEY (repo CI, a local build
+ * Needs RUNBOX_TEMPLATE and AGENT37_API_KEY, and RUNBOX_REGISTRY_AUTH when the image is private. With no AGENT37_API_KEY (repo CI, a local build
  * without secrets) it skips with one log line; every other failure exits non-zero.
  */
 import { createAgent37Client } from '../src/agent37/client';
+import { parseRegistryAuth } from '../src/core/registry-auth';
 import { RUNNER_IMAGE } from '../src/runner/image';
 import { ensureTemplate } from '../src/service/ensure-template';
 
@@ -23,7 +24,8 @@ if (name === undefined || name === '') {
 }
 
 try {
-  const client = createAgent37Client({ apiKey, template: name });
+  const registryAuth = parseRegistryAuth(process.env.RUNBOX_REGISTRY_AUTH);
+  const client = createAgent37Client({ apiKey, template: name, registryAuth });
   const result = await ensureTemplate(client, name, RUNNER_IMAGE);
   console.log(
     `ensure-template: ${name} ${result.kind} at ${String(result.template.imageRef)} revision=${String(result.template.revision ?? '?')}`,
