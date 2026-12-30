@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { RunnerSpec } from '../core/label';
+import type { RegistryAuth } from '../core/registry-auth';
 import type { VmType } from '../core/vm-type';
 
 /** Typed Agent37 control-plane client. One client per deployment (one API key from env). */
@@ -135,6 +136,8 @@ export type Agent37ClientOptions = {
   apiKey: string;
   /** Agent37 template every VM boots from (the runbox runner image). */
   template: string;
+  /** Login for a private runner image. Agent37 does not store it, so every image change sends it. */
+  registryAuth?: RegistryAuth;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   maxAttempts?: number;
@@ -146,6 +149,11 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
   const doFetch = options.fetchImpl ?? fetch;
   const maxAttempts = options.maxAttempts ?? 4;
   const sleep = options.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+
+  const templateImage = (imageRef: string) => ({
+    image_ref: imageRef,
+    ...(options.registryAuth === undefined ? {} : { registry_auth: options.registryAuth }),
+  });
 
   const request = async (
     method: string,
@@ -279,7 +287,7 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     },
 
     async createTemplate({ name, imageRef }) {
-      const response = await request('POST', '/templates', { name, image_ref: imageRef });
+      const response = await request('POST', '/templates', { name, ...templateImage(imageRef) });
       if (!response.ok) {
         throw new Agent37Error(
           `agent37 create template ${name} -> ${response.status} ${await response.text()}`,
@@ -290,9 +298,11 @@ export function createAgent37Client(options: Agent37ClientOptions): Agent37Port 
     },
 
     async updateTemplate({ name, imageRef }) {
-      const response = await request('PATCH', `/templates/${encodeURIComponent(name)}`, {
-        image_ref: imageRef,
-      });
+      const response = await request(
+        'PATCH',
+        `/templates/${encodeURIComponent(name)}`,
+        templateImage(imageRef),
+      );
       if (!response.ok) {
         throw new Agent37Error(
           `agent37 update template ${name} -> ${response.status} ${await response.text()}`,

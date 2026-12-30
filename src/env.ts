@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parsePerfSchedule } from './core/perf-schedule';
+import { parseRegistryAuth, type RegistryAuth } from './core/registry-auth';
 import { NO_REPO_LIMITS, parseRepoLimits, type RepoLimits } from './core/repo-limit';
 import type { PerfSetting } from './core/vm-type';
 
@@ -12,6 +13,8 @@ const envSchema = z
     GITHUB_WEBHOOK_SECRET: z.string().min(1),
     AGENT37_API_KEY: z.string().min(1),
     RUNBOX_TEMPLATE: z.string().min(1),
+    // Optional: `username:token` for a private runner image; unset means the image is public.
+    RUNBOX_REGISTRY_AUTH: z.string().optional(),
     RUNBOX_MAX_VMS: z.coerce.number().int().positive(),
     // Optional: limits per repo under RUNBOX_MAX_VMS; unset means only RUNBOX_MAX_VMS applies.
     RUNBOX_REPO_MAX_VMS: z.string().optional(),
@@ -23,6 +26,15 @@ const envSchema = z
     CRON_SECRET: z.string().min(1),
   })
   .superRefine((data, ctx) => {
+    try {
+      parseRegistryAuth(data.RUNBOX_REGISTRY_AUTH);
+    } catch (error) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['RUNBOX_REGISTRY_AUTH'],
+        message: (error as Error).message,
+      });
+    }
     if (data.RUNBOX_REPO_MAX_VMS !== undefined) {
       try {
         parseRepoLimits(data.RUNBOX_REPO_MAX_VMS);
@@ -56,7 +68,11 @@ const envSchema = z
 
 type ParsedEnv = z.infer<typeof envSchema>;
 
-export type Env = ParsedEnv & { perfSetting: PerfSetting; repoLimits: RepoLimits };
+export type Env = ParsedEnv & {
+  perfSetting: PerfSetting;
+  repoLimits: RepoLimits;
+  registryAuth: RegistryAuth | undefined;
+};
 
 const perfSettingFrom = (data: ParsedEnv): PerfSetting => {
   const setting = data.RUNBOX_PERF_MODE ?? 'off';
@@ -77,6 +93,7 @@ export function loadEnv(source: Record<string, string | undefined> = process.env
     // Vercel and .env files both ship PEM keys with escaped newlines.
     GITHUB_APP_PRIVATE_KEY: parsed.data.GITHUB_APP_PRIVATE_KEY.replace(/\\n/g, '\n'),
     perfSetting: perfSettingFrom(parsed.data),
+    registryAuth: parseRegistryAuth(parsed.data.RUNBOX_REGISTRY_AUTH),
     repoLimits:
       parsed.data.RUNBOX_REPO_MAX_VMS === undefined
         ? NO_REPO_LIMITS

@@ -23,6 +23,25 @@ describe('loadEnv RUNBOX_POOL', () => {
   });
 });
 
+describe('loadEnv RUNBOX_REGISTRY_AUTH', () => {
+  test('unset means no registry login', () => {
+    expect(loadEnv(base).registryAuth).toBeUndefined();
+  });
+
+  test('parses the login', () => {
+    expect(loadEnv({ ...base, RUNBOX_REGISTRY_AUTH: 'octocat:token' }).registryAuth).toEqual({
+      username: 'octocat',
+      password: 'token',
+    });
+  });
+
+  test('rejects a malformed value at startup', () => {
+    expect(() => loadEnv({ ...base, RUNBOX_REGISTRY_AUTH: 'token-only' })).toThrow(
+      'invalid runbox environment: RUNBOX_REGISTRY_AUTH',
+    );
+  });
+});
+
 describe('loadEnv RUNBOX_REPO_MAX_VMS', () => {
   test('unset means no repo has a limit of its own', () => {
     expect(repoMaxVms(loadEnv(base).repoLimits, 'acme/widgets')).toBe(Number.POSITIVE_INFINITY);

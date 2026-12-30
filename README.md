@@ -111,6 +111,7 @@ Every value is required unless the row says optional. There are no other default
 | `GITHUB_WEBHOOK_SECRET`     | Webhook signing secret                                                                                        |
 | `AGENT37_API_KEY`           | Agent37 workspace API key                                                                                     |
 | `RUNBOX_TEMPLATE`           | Agent37 template the VMs boot from (the runner image), named `runbox-runner` for this deployment              |
+| `RUNBOX_REGISTRY_AUTH`      | Optional: `username:token` to pull a private runner image; on GHCR a classic token with `read:packages`       |
 | `RUNBOX_MAX_VMS`            | Positive integer cap on live `runbox-*` VMs                                                                   |
 | `RUNBOX_REPO_MAX_VMS`       | Optional: caps per repo under `RUNBOX_MAX_VMS`, e.g. `6` or `4,owner/repo=8`; unset = no cap per repo         |
 | `RUNBOX_PERF_MODE`          | Optional: `always`, `schedule` or `off` for the VM type of a new VM; unset = `off`                            |
