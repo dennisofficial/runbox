@@ -134,6 +134,18 @@ RUN minor="$(curl -fsSL --retry 3 https://dl.k8s.io/release/stable.txt | cut -d.
   && rm -rf /var/lib/apt/lists/* \
   && kubectl version --client
 
+# The tools above are installed, so their apt repositories go. Each has a signing key of its own, and
+# an expired one fails every `apt-get update` in a job until the image is rebuilt: the Kubernetes key
+# did that in December 2026. GitHub's ubuntu-24.04 image drops the Kubernetes and Google Cloud
+# sources too. The update and install at the end prove that a job can still install a package.
+RUN rm /etc/apt/sources.list.d/github-cli.list \
+      /etc/apt/sources.list.d/nodesource.sources \
+      /etc/apt/sources.list.d/google-cloud-sdk.list \
+      /etc/apt/sources.list.d/kubernetes.list \
+  && apt-get update --error-on=any \
+  && apt-get install -y --simulate ffmpeg \
+  && rm -rf /var/lib/apt/lists/*
+
 # Lazy docker-in-docker: /usr/local/bin/docker shadows the base's static /usr/bin/docker and
 # starts the baked dockerd through sudo on first use. Agent37 gives the VM no systemd, so the
 # daemon is started by the entrypoint (or by this shim if the entrypoint's start failed).
